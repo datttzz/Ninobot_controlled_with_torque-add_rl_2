@@ -5,20 +5,89 @@ import argparse
 from copy import deepcopy
 from datetime import datetime
 import json
+import hashlib
+import shutil
 from pathlib import Path
 
 import numpy as np
 from plotting_compat import prepare_matplotlib_namespace
 prepare_matplotlib_namespace()
 from stable_baselines3 import SAC
-from stable_baselines3.common.callbacks import CheckpointCallback
+from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
 from stable_baselines3.common.monitor import Monitor
 import torch
 import yaml
 
-from ros_env import NinoResidualEnv, OBSERVATIONS
+from ros_env import NinoResidualEnv, OBSERVATIONS, TRANSITION_TIMING_FIELDS
 from runtime import resolve_device, verify_model_device
 from episode_outcome import InfrastructureFault
+
+
+class SACTimingCallback(BaseCallback):
+    """Ghi số update đã quan sát; không predict/learn hoặc CUDA synchronize."""
+    def __init__(self, path):
+        super().__init__()
+        self.path = Path(path)
+        self.stream = None
+
+    def _on_training_start(self):
+        self.start_updates = int(self.model._n_updates)
+        self.stream = self.path.open('x', buffering=1)
+
+    def _on_step(self):
+        observed = int(self.model._n_updates)
+        for index, info in enumerate(self.locals.get('infos', [])):
+            row = dict(num_timesteps=int(self.num_timesteps), env_index=index,
+                gradient_updates_completed_observed=observed,
+                gradient_updates_at_training_start=self.start_updates,
+                update_observation_stage='after_env_step_before_following_SAC_update',
+                callback_may_precede_next_update=True)
+            for key in (*TRANSITION_TIMING_FIELDS, 'timing_episode_index', 'timing_episode_step',
+                        'transition_timing_valid', 'transition_timing_status',
+                        'outside_step_wall_origin'):
+                if key in info:
+                    row[key] = info[key]
+            self.stream.write(json.dumps(row, allow_nan=False)+'\n')
+        return True
+
+    def close(self):
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+
+    def _on_training_end(self):
+        self.close()
+
+
+class AbsoluteMilestoneCallback(BaseCallback):
+    """Mốc dựa num_timesteps thật; lưu sau learn/gradient cuối, đã đóng Gazebo."""
+    milestones = (50000, 70000, 100000)
+
+    def __init__(self, run):
+        super().__init__()
+        self.run = Path(run)
+
+    def _on_step(self):
+        return True
+
+    def save_completed(self, model):
+        steps = int(model.num_timesteps)
+        if steps not in self.milestones:
+            return
+        directory = self.run/'checkpoints'/f'step_{steps}'
+        directory.mkdir(parents=True, exist_ok=False)
+        model.save(str(directory/'model'))
+        model.save_replay_buffer(str(directory/'replay_buffer.pkl'))
+        for name in ('config.yaml','metadata.json'):
+            shutil.copyfile(self.run/name,directory/name)
+        evidence = dict(num_timesteps=steps, gradient_updates=int(model._n_updates),
+            replay_pos=int(model.replay_buffer.pos),replay_full=bool(model.replay_buffer.full),
+            save_stage='after_completed_learn_and_owned_session_close',
+            model_sha256=hashlib.sha256((directory/'model.zip').read_bytes()).hexdigest(),
+            replay_sha256=hashlib.sha256((directory/'replay_buffer.pkl').read_bytes()).hexdigest())
+        (directory/'checkpoint.json').write_text(json.dumps(evidence,indent=2))
+        for name in ('model.zip','replay_buffer.pkl'):
+            (directory/name).chmod(0o444)
 
 
 def main():
@@ -75,9 +144,16 @@ def main():
                     action_scale_nm=config['environment']['residual_limit'],
                     model=str(Path(args.model).resolve()) if args.model else None,
                     deterministic=args.mode == 'evaluate',
+                    transition_mode=('paused_physics_steps_v1'
+                        if config['environment'].get('synchronous_steps') else 'free_running_legacy'),
+                    reward_version=config.get('reward',{}).get('version','legacy_v1'),
+                    sensor_processing=config.get('sensor_processing'),
                     resume_model=str(Path(args.resume).resolve()) if args.resume else None,
                     resume_replay=str(Path(args.replay_buffer).resolve()) if args.replay_buffer else None,
                     target_timesteps=args.steps, checkpoint_every=args.checkpoint_every,
+                    checkpoint_mode=('absolute_50000_70000_100000_after_session_close'
+                        if config.get('reward',{}).get('version')=='integrated_tracking_vibration_v2'
+                        else 'periodic_legacy'),
                     device=device, device_info=device_info, torch=torch.__version__, policy_validated=False)
     (run/'metadata.json').write_text(json.dumps(metadata, indent=2))
     print(f'Run: {run}', flush=True)
@@ -97,6 +173,11 @@ def main():
                 saved_config = yaml.safe_load((source/'config.yaml').read_text())
                 if saved_config != config:
                     raise ValueError('Resume config differs from saved config; use the original --config')
+                if (source/'checkpoint.json').exists():
+                    evidence = json.loads((source/'checkpoint.json').read_text())
+                    for filename,key in ((args.resume,'model_sha256'),(args.replay_buffer,'replay_sha256')):
+                        if hashlib.sha256(Path(filename).read_bytes()).hexdigest() != evidence[key]:
+                            raise ValueError('Resume model/replay does not match checkpoint manifest')
                 model = SAC.load(args.resume, env=env, device=device, force_reset=True)
                 model.load_replay_buffer(args.replay_buffer)
             else:
@@ -110,13 +191,40 @@ def main():
             print(f'Target: {args.steps}; restored: {model.num_timesteps}; remaining: {remaining}', flush=True)
             callback = CheckpointCallback(save_freq=args.checkpoint_every, save_path=str(run/'checkpoints'),
                                           name_prefix='sac', save_replay_buffer=True)
-            if remaining:
-                model.learn(total_timesteps=remaining, callback=callback, log_interval=1,
-                            reset_num_timesteps=not bool(args.resume))
+            timing_callback = SACTimingCallback(run/'sac_step_timing.jsonl')
+            milestones = AbsoluteMilestoneCallback(run)
+            try:
+                # Không phụ thuộc n_calls sau resume. Các chặng kết thúc đúng mốc
+                # để serialize model/replay khi không còn Gazebo/lease hoạt động.
+                integrated = config.get('reward',{}).get('version') == 'integrated_tracking_vibration_v2'
+                targets = sorted({args.steps, *(n for n in milestones.milestones
+                    if integrated and model.num_timesteps < n <= args.steps)})
+                for target in targets:
+                    remaining = target-int(model.num_timesteps)
+                    if not remaining:
+                        continue
+                    if model.num_timesteps:
+                        model._last_obs = None  # Chặng trước đã đóng session; reset thật.
+                    timing_callback = SACTimingCallback(run/('sac_step_timing.jsonl'
+                        if not (run/'sac_step_timing.jsonl').exists() else f'sac_step_timing_to_{target}.jsonl'))
+                    callbacks = [timing_callback,milestones] if integrated else [callback,timing_callback]
+                    model.learn(total_timesteps=remaining, callback=callbacks,
+                                log_interval=1,reset_num_timesteps=not bool(model.num_timesteps))
+                    if integrated:
+                        env.env._cleanup()  # Giữ context cho chặng sau, dừng owned Nav2/Gazebo.
+                        milestones.save_completed(model)
+            finally:
+                timing_callback.close()
             if args.mode == 'smoke' and model._n_updates == 0:
                 raise RuntimeError('Smoke test did not perform any SAC gradient updates; increase --steps')
-            model.save(str(run/'model'))
-            model.save_replay_buffer(str(run/'replay_buffer.pkl'))
+            bundle=run/'checkpoints'/f'step_{int(model.num_timesteps)}'
+            if integrated and (bundle/'checkpoint.json').exists():
+                # Chỉ một bản bytes. Bundle mới bất biến; link root phục vụ CLI cũ.
+                for name in ('model.zip','replay_buffer.pkl'):
+                    (run/name).symlink_to(Path('checkpoints')/bundle.name/name)
+            else:
+                model.save(str(run/'model'))
+                model.save_replay_buffer(str(run/'replay_buffer.pkl'))
             (run/'device_verification.json').write_text(json.dumps(verify_model_device(model, device), indent=2))
             result = dict(timesteps=model.num_timesteps, gradient_updates=model._n_updates,
                           smoke_only=args.mode == 'smoke', policy_validated=False)
@@ -140,6 +248,9 @@ def main():
                 results.append(dict(episode=episode, reward=total_reward, steps=steps,
                                     outcome=info['outcome'], path_sha256=info['path_sha256'],
                                     planning_requests=info['planning_requests']))
+                results[-1].update({key:info[key] for key in (
+                    'nav2_succeeded','amcl_task_pass','mission_pass','amcl_goal_xy_m',
+                    'amcl_goal_yaw_rad','mission_max_cross_track_m','reward_version') if key in info})
                 (run/'result.json').write_text(json.dumps(results, indent=2))
                 print(json.dumps(results[-1]), flush=True)
             (run/'result.json').write_text(json.dumps(results, indent=2))

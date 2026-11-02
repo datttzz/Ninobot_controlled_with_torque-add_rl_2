@@ -40,6 +40,68 @@ from odom_warmup import OdomWarmup
 INFRASTRUCTURE_ERROR = 65001
 
 
+class SimulationLease:
+    """Clock wall trừ các khoảng Gazebo pause được chủ môi trường xác nhận.
+
+    Chỉ bật cho simulation có handshake. Heartbeat vẫn dùng monotonic thật:
+    không biến clock bị treo hoặc process RL chết thành pause hợp lệ.
+    """
+    timeout = 0.2
+
+    def __init__(self):
+        self.intervals = []
+        self.pause_begin = None
+        self.anchor = None
+        self.received = None
+        self.sequence = -1
+        self.phase = None
+        self.revoked = False
+
+    def update(self, message, wall, sim):
+        if self.revoked:
+            raise ValueError('Simulation lease revoked after infrastructure fault')
+        seq, phase, anchor = message['sequence'], message['phase'], message['sim_s']
+        if (not isinstance(seq, int) or isinstance(seq, bool) or seq < self.sequence
+                or phase not in ('paused', 'stepping') or not isfinite(anchor)):
+            raise ValueError('Invalid/stale simulation lease')
+        if seq == self.sequence and phase != self.phase:
+            raise ValueError('Simulation phase changed without a new sequence')
+        if phase == 'paused':
+            if sim < anchor-1e-6:
+                return False  # /clock chưa đến; chờ heartbeat tiếp theo, không giả clock.
+            if abs(sim-anchor) > 1e-6:
+                raise ValueError('Simulation advanced during a paused lease')
+            if self.pause_begin is None:
+                self.pause_begin = wall
+            elif anchor != self.anchor:
+                raise ValueError('Paused simulation anchor changed')
+            self.anchor = anchor
+        elif self.pause_begin is not None:
+            self.intervals.append((self.pause_begin, wall))
+            self.pause_begin = self.anchor = None
+        self.sequence, self.received, self.phase = seq, wall, phase
+        return True
+
+    def active_time(self, wall):
+        credit = sum(max(0., min(wall, end)-begin) for begin, end in self.intervals)
+        if self.pause_begin is not None:
+            credit += max(0., wall-self.pause_begin)
+        return wall-credit
+
+    def check(self, wall, sim):
+        if self.pause_begin is not None:
+            if self.received is None or wall-self.received > self.timeout:
+                raise ValueError('Paused simulation lease heartbeat expired')
+            if abs(sim-self.anchor) > 1e-6:
+                raise ValueError('Simulation advanced without stepping handshake')
+
+    def revoke(self, wall):
+        if self.pause_begin is not None:
+            self.intervals.append((self.pause_begin, wall))
+            self.pause_begin = self.anchor = None
+        self.revoked = True
+
+
 class PoseUnavailableError(ValueError):
     pass
 
@@ -52,7 +114,7 @@ class EpisodeManager(Node):
                         candidate_timeout=0.5, planning_timeout=15.0, episode_timeout=180.0,
                         stop_timeout=5.0, stop_linear_tolerance=0.02,
                         stop_angular_tolerance=0.05, global_frame='map', base_frame='base_footprint',
-                        reference_path_file='')
+                        reference_path_file='', synchronous_simulation=False)
         for name, value in defaults.items():
             self.declare_parameter(name, value)
         self.cfg = {name: self.get_parameter(name).value for name in defaults}
@@ -76,8 +138,15 @@ class EpisodeManager(Node):
             cross_track_error(*points[0], points)
             self.saved_reference = path
         for name, value in self.cfg.items():
-            if isinstance(value, (int, float)) and (not isfinite(value) or value <= 0):
+            if not isinstance(value, bool) and isinstance(value, (int, float)) and (not isfinite(value) or value <= 0):
                 raise ValueError(f'{name} must be finite and positive')
+        self.simulation_lease = None
+        if self.cfg['synchronous_simulation']:
+            if not self.get_parameter('use_sim_time').value:
+                raise ValueError('Synchronous lease requires use_sim_time=true')
+            self.simulation_lease = SimulationLease()
+            self.simulation_ack = self.create_publisher(String, '/episode/simulation_lease_ack', 1)
+            self.create_subscription(String, '/episode/simulation_lease', self.on_simulation_lease, 1)
         self.group = ReentrantCallbackGroup()
         self.odom_warmup = OdomWarmup(self.cfg['odom_warmup_duration'], self.cfg['pose_timeout']/2)
         self.failure_code = 1
@@ -143,7 +212,26 @@ class EpisodeManager(Node):
 
     def on_candidate(self, message):
         if all(isfinite(v) for v in (message.linear.x, message.linear.y, message.angular.z)):
-            self.candidate, self.candidate_received = message, monotonic()
+            self.candidate, self.candidate_received = message, self.active_time()
+
+    def active_time(self, wall=None):
+        wall = monotonic() if wall is None else wall
+        lease = getattr(self, 'simulation_lease', None)
+        return lease.active_time(wall) if lease is not None else wall
+
+    def on_simulation_lease(self, message):
+        try:
+            raw = json.loads(message.data)
+            if raw['episode_id'] != self.episode_id:
+                raise ValueError('Simulation lease belongs to another episode')
+            if self.count_publishers('/episode/simulation_lease') != 1:
+                raise ValueError('Simulation lease must have one owner')
+            self._sync_odometry()
+            if self.simulation_lease.update(raw, monotonic(), self.get_clock().now().nanoseconds*1e-9):
+                self.simulation_ack.publish(String(data=json.dumps(raw)))
+        except (KeyError, TypeError, ValueError) as exc:
+            self.simulation_lease.revoke(monotonic())
+            self.stop('FAILED', str(exc), INFRASTRUCTURE_ERROR)
 
     def _cache_odometry(self, message):
         with self._odom_lock:
@@ -167,7 +255,7 @@ class EpisodeManager(Node):
         if not all(isfinite(x) for x in (v.linear.x, v.linear.y, v.angular.z)):
             self.stop('FAILED', 'Non-finite odometry velocity', INFRASTRUCTURE_ERROR)
             return
-        now = monotonic() if received_at is None else received_at
+        now = self.active_time(received_at)
         stamp = message.header.stamp.sec*1000000000+message.header.stamp.nanosec
         if self.odom_warmup.stamp is not None and stamp < self.odom_warmup.stamp:
             self.stop('FAILED', 'Odometry clock moved backwards', INFRASTRUCTURE_ERROR)
@@ -176,7 +264,7 @@ class EpisodeManager(Node):
 
     def stopped(self):
         self._sync_odometry()
-        if self.odom is None or monotonic()-self.odom_received > self.cfg['pose_timeout']:
+        if self.odom is None or self.active_time()-self.odom_received > self.cfg['pose_timeout']:
             return False
         v = self.odom.twist.twist
         return (hypot(v.linear.x, v.linear.y) <= self.cfg['stop_linear_tolerance']
@@ -216,7 +304,7 @@ class EpisodeManager(Node):
             return 'Planner/controller action servers not ready'
         if not self.stopped():
             return 'Odometry not fresh or robot not stopped'
-        if not self.odom_warmup.ready(monotonic()):
+        if not self.odom_warmup.ready(self.active_time()):
             return 'Waiting for continuous advancing odometry stream'
         if self.count_publishers('/cmd_vel') != 1:
             return 'Another /cmd_vel publisher exists'
@@ -239,7 +327,7 @@ class EpisodeManager(Node):
         self.failure_code = 1
         self.reference, self.points, self.path_hash = None, (), ''
         self.candidate_received = 0.0
-        self.started = monotonic()
+        self.started = self.active_time()
         self.set_state('PLANNING')
         goal = ComputePathToPose.Goal()
         goal.goal, goal.planner_id = handle.request.pose, 'GridBased'
@@ -351,7 +439,7 @@ class EpisodeManager(Node):
             return
         self.outcome = outcome
         self.failure_code = error_code
-        self.stop_started, self.still_since = monotonic(), None
+        self.stop_started, self.still_since = self.active_time(), None
         self.set_state('STOPPING', reason)
         self.output.publish(Twist())
         self.cancel_child()
@@ -393,7 +481,13 @@ class EpisodeManager(Node):
     def tick(self):
         self._sync_odometry()
         output = Twist()
-        now = monotonic()
+        if self.simulation_lease is not None:
+            try:
+                self.simulation_lease.check(monotonic(), self.get_clock().now().nanoseconds*1e-9)
+            except ValueError as exc:
+                self.simulation_lease.revoke(monotonic())
+                self.stop('FAILED', str(exc), INFRASTRUCTURE_ERROR)
+        now = self.active_time()
         if self.state in ('PLANNING', 'FOLLOWING'):
             if self.outer and self.outer.is_cancel_requested:
                 self.stop('CANCELED', 'Canceled by user')

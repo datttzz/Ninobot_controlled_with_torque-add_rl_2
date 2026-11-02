@@ -130,6 +130,9 @@ class EffortDrive(Node):
         )
         self.base_torque_publisher = self.create_publisher(Float64MultiArray, "/wheel_torque_base", 10)
         self.residual_publisher = self.create_publisher(Float64MultiArray, "/wheel_residual_applied", 10)
+        self.residual_watchdog_cycles = 0
+        # ACK nhận lệnh, không phải bằng chứng mô-men đã tác động lên bánh.
+        self.residual_receipt_publisher = self.create_publisher(String, '/wheel_residual_receipt', 1)
         self.diagnostics_publisher = self.create_publisher(String, '/wheel_control_status', 10)
         if self.residual.enabled:
             self.create_subscription(Float64MultiArray, "/wheel_torque_residual",
@@ -200,7 +203,11 @@ class EffortDrive(Node):
                 derivative.reset()
 
     def _residual_callback(self, message):
-        self.residual.update(message.data, monotonic())
+        received_wall = monotonic()
+        accepted = self.residual.update(message.data, received_wall)
+        self.residual_receipt_publisher.publish(String(data=json.dumps(dict(
+            received_wall_s=received_wall, accepted=accepted,
+            values=list(self.residual.command), following=self.residual.following))))
 
     def _episode_callback(self, message):
         try:
@@ -297,6 +304,7 @@ class EffortDrive(Node):
             and (now_ns - self.last_torque_ns) * 1.0e-9 <= self.torque_timeout
         )
         base_efforts, residual_applied = [0.0, 0.0], [0.0, 0.0]
+        residual_evaluated_wall = None
         saturated = [False, False]
         if torque_override_active:
             efforts = list(self.override_torque)
@@ -341,12 +349,17 @@ class EffortDrive(Node):
                     clamp(effort, -self.max_velocity_torque, self.max_velocity_torque)
                 )
             base_efforts = list(efforts)
+            residual_evaluated_wall = monotonic()
             efforts, residual_applied = self.residual.combine(
-                base_efforts, monotonic(),
+                base_efforts, residual_evaluated_wall,
                 moving=command_is_fresh and (abs(linear) > 1e-9 or abs(angular) > 1e-9),
                 total_limit=self.max_velocity_torque)
 
         requested_efforts = list(efforts)
+        if (residual_evaluated_wall is not None and self.residual.enabled and self.residual.following
+                and self.residual.received is not None
+                and residual_evaluated_wall-self.residual.received > self.residual.timeout):
+            self.residual_watchdog_cycles += 1
         for index, value in enumerate(requested_efforts):
             saturated[index] |= abs(value) >= self.max_velocity_torque
         slew_limited = [abs(value-old) > self.max_effort_rate*dt
@@ -371,6 +384,25 @@ class EffortDrive(Node):
         self.effort_publisher.publish(command)
         torque_status_period_ns = int(1.0e9 / self.torque_status_publish_rate)
         if now_ns - self.last_torque_status_publish_ns >= torque_status_period_ns:
+            diagnostic_wall = residual_evaluated_wall if residual_evaluated_wall is not None else monotonic()
+            if not self.residual.enabled:
+                residual_gate_reason = 'disabled'
+            elif torque_override_active:
+                residual_gate_reason = 'direct_torque_override'
+            elif not self.have_wheel_state:
+                residual_gate_reason = 'feedback_missing'
+            elif not self.residual.following:
+                residual_gate_reason = 'not_following'
+            elif not command_is_fresh:
+                residual_gate_reason = 'cmd_vel_stale'
+            elif abs(linear) < 1e-9 and abs(angular) < 1e-9:
+                residual_gate_reason = 'cmd_vel_stopped'
+            elif self.residual.received is None:
+                residual_gate_reason = 'no_residual_command'
+            elif not 0 <= diagnostic_wall-self.residual.received <= self.residual.timeout:
+                residual_gate_reason = 'residual_watchdog'
+            else:
+                residual_gate_reason = 'active'
             self.applied_torque_publisher.publish(command)
             self.base_torque_publisher.publish(Float64MultiArray(data=base_efforts))
             self.residual_publisher.publish(Float64MultiArray(data=residual_applied))
@@ -383,6 +415,17 @@ class EffortDrive(Node):
                 velocity_kd=self.kd, derivative_alpha=[d.alpha for d in self.derivatives],
                 feedback_valid=self.have_wheel_state, feedback_status=self.feedback_status,
                 feedback_stamp_s=self.last_joint_stamp_ns*1e-9 if self.last_joint_stamp_ns is not None else None,
+                residual_requested=list(self.residual.command),
+                residual_gate_reason=residual_gate_reason,
+                residual_accepted_before_slew=list(residual_applied),
+                base_torque_command=list(base_efforts),
+                final_torque_command=list(efforts),
+                residual_watchdog_cycles=self.residual_watchdog_cycles,
+                residual_received_wall_s=self.residual.received,
+                residual_age_wall_s=(diagnostic_wall-self.residual.received
+                    if self.residual.received is not None else None),
+                residual_watchdog_expired=(self.residual.received is not None
+                    and diagnostic_wall-self.residual.received > self.residual.timeout),
                 direct_torque_without_feedback=torque_override_active and not self.have_wheel_state))))
             self.last_torque_status_publish_ns = now_ns
 

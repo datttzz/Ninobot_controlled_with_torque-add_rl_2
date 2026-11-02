@@ -26,8 +26,13 @@ def test_residual_adapter_gates_stop_failure_and_timeout():
     joints = probe.create_publisher(JointState, '/joint_states', 1)
     residual = probe.create_publisher(Float64MultiArray, '/wheel_torque_residual', 1)
     received = []
+    diagnostics, receipts = [], []
     probe.create_subscription(Float64MultiArray, '/wheel_residual_applied',
                               lambda m: received.append(list(m.data)), 10)
+    probe.create_subscription(String, '/wheel_control_status',
+                              lambda m: diagnostics.append(json.loads(m.data)), 10)
+    probe.create_subscription(String, '/wheel_residual_receipt',
+                              lambda m: receipts.append(json.loads(m.data)), 10)
 
     def spin(seconds):
         deadline = monotonic()+seconds
@@ -61,6 +66,9 @@ def test_residual_adapter_gates_stop_failure_and_timeout():
         assert received[-1][0] > 0
         spin(0.25)
         assert received[-1] == [0.0, 0.0]
+        assert any(r['accepted'] and r['following'] for r in receipts)
+        assert max(r['residual_watchdog_cycles'] for r in diagnostics) > 0
+        assert any(r['residual_gate_reason'] == 'residual_watchdog' for r in diagnostics)
     finally:
         executor.remove_node(adapter)
         executor.remove_node(probe)

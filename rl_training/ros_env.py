@@ -5,9 +5,10 @@ encoder integration, PI state, TF and localization all start fresh together.
 """
 
 from datetime import datetime
+from collections import deque
 import hashlib
 import json
-from math import atan2
+from math import atan2, isfinite
 import os
 from pathlib import Path
 import signal
@@ -25,6 +26,7 @@ from nav_msgs.msg import Odometry, Path as PathMessage
 from rcl_interfaces.srv import GetParameters
 from rclpy.action import ActionClient
 from rclpy.context import Context
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -35,11 +37,11 @@ from std_msgs.msg import Float64MultiArray, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from features import calculate_reward, imu_features, path_features
+from features import calculate_reward, imu_features, path_features, TimedSamples, SensorWindowError
 from episode_outcome import InfrastructureFault, navigation_outcome
 from startup import StartupFault, retry_startup
 from experiment_guard import ResourceGuard
-from mission_measurement import pose_evidence
+from mission_measurement import pose_evidence, mission_conditions
 
 OBSERVATIONS = [
     'cross_track', 'heading_error', 'remaining', 'roll', 'pitch',
@@ -48,6 +50,63 @@ OBSERVATIONS = [
     'base_left', 'base_right', 'previous_action_left', 'previous_action_right',
     'residual_left', 'residual_right',
 ]
+
+TRANSITION_TIMING_FIELDS = (
+    'transition_start_sim_s', 'step_entry_sim_s', 'reward_start_sim_s',
+    'action_request_sim_s', 'action_publish_return_sim_s', 'transition_end_sim_s',
+    'decision_gap_sim_s', 'transition_elapsed_sim_s', 'reward_dt_s',
+    'unaccounted_reward_sim_s', 'outside_step_wall_s', 'step_wall_s',
+)
+
+
+def transition_fields(*, start_sim, entry_sim, reward_start_sim, request_sim,
+                      publish_return_sim, end_sim, previous_return_wall,
+                      entry_wall, end_wall, reward_dt):
+    """Chỉ số học chẩn đoán: giữ hiệu có dấu, không trộn clock hoặc sửa dt."""
+    values = dict(transition_start_sim_s=start_sim, step_entry_sim_s=entry_sim,
+        reward_start_sim_s=reward_start_sim, action_request_sim_s=request_sim,
+        action_publish_return_sim_s=publish_return_sim, transition_end_sim_s=end_sim,
+        decision_gap_sim_s=entry_sim-start_sim,
+        transition_elapsed_sim_s=end_sim-start_sim, reward_dt_s=reward_dt,
+        unaccounted_reward_sim_s=(end_sim-start_sim)-reward_dt,
+        outside_step_wall_s=entry_wall-previous_return_wall,
+        step_wall_s=end_wall-entry_wall)
+    reasons = []
+    sim = [start_sim, entry_sim, reward_start_sim, request_sim, publish_return_sim, end_sim]
+    if any(not isfinite(v) for v in values.values()):
+        reasons.append('nonfinite_clock_or_duration')
+    if any(b<a for a,b in zip(sim,sim[1:])):
+        reasons.append('sampled_sim_clock_moved_backwards')
+    if entry_wall<previous_return_wall or end_wall<entry_wall:
+        reasons.append('monotonic_clock_moved_backwards')
+    # Chỉ nguồn clock ngoài hợp đồng mới không hữu hạn: null, không tạo 0 giả.
+    values = {key:value if isfinite(value) else None for key,value in values.items()}
+    values.update(transition_timing_valid=not reasons,
+                  transition_timing_status='valid' if not reasons else '; '.join(reasons))
+    return values
+
+
+def same_world_statistics_publishers(root_publishers, world_publishers, topics):
+    """Chỉ dùng /stats nhanh khi discovery chứng minh đúng một world/server."""
+    worlds = {t for t in topics if t.startswith('/world/') and t.endswith('/stats')}
+    if worlds != {'/world/long_hall/stats'} or len(root_publishers) != 1 or len(world_publishers) != 1:
+        return False
+    root, world = root_publishers[0], world_publishers[0]
+    return (bool(root.ctrl) and root.ctrl == world.ctrl
+            and root.msg_type_name == world.msg_type_name == 'gz.msgs.WorldStatistics')
+
+
+def residual_receipt_matches(receipt, physical, limit, request_wall):
+    """ACK trả giá trị đã clamp của controller, không phải float32 phía actor."""
+    try:
+        stamp = float(receipt['received_wall_s'])
+        values = np.asarray(receipt['values'],dtype=float)
+        expected = np.clip(np.asarray(physical,dtype=float),-limit,limit)
+        return bool(receipt['accepted'] is True and isfinite(stamp) and stamp >= request_wall
+            and values.shape == expected.shape == (2,) and np.isfinite(values).all()
+            and np.allclose(values,expected,atol=1e-8,rtol=0))
+    except (KeyError,TypeError,ValueError):
+        return False
 
 
 class ObservationNotReady(RuntimeError):
@@ -64,7 +123,13 @@ class Bridge(Node):
                          parameter_overrides=[Parameter('use_sim_time', value=True)])
         self.data, self.received = {}, {}
         self.data_lock = Lock()
+        self.control_timing_enabled = False
+        self.control_timing = deque(maxlen=512)
+        self.control_timing_dropped = 0
+        self.reward_imu = self.reward_pose = None
+        self.mission_max_cross_track = None
         self.state, self.reference, self.reference_hash = {}, None, None
+        self.reference_points = None
         self.tf = Buffer()
         self.listener = TransformListener(self.tf, self)
         for topic, kind, key, qos in [
@@ -75,6 +140,8 @@ class Bridge(Node):
             ('/wheel_torque_applied', Float64MultiArray, 'total', 1),
             ('/wheel_residual_applied', Float64MultiArray, 'residual', 1),
             ('/wheel_control_status', String, 'control_status', 1),
+            ('/wheel_residual_receipt', String, 'residual_receipt', 1),
+            ('/episode/simulation_lease_ack', String, 'simulation_lease_ack', 1),
         ]:
             self.create_subscription(kind, topic, lambda m, k=key: self.receive(k, m), qos)
         latch = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -82,11 +149,100 @@ class Bridge(Node):
         self.create_subscription(PathMessage, '/episode/reference_path', self.on_path, latch)
         self.residual_pub = self.create_publisher(Float64MultiArray, '/wheel_torque_residual', 1)
         self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
+        self.lease_pub = self.create_publisher(String, '/episode/simulation_lease', 1)
         self.navigator = ActionClient(self, NavigateToPose, '/navigate_to_pose')
 
     def receive(self, key, message):
         with self.data_lock:
             self.data[key], self.received[key] = message, monotonic()
+            if key == 'control_status' and self.control_timing_enabled:
+                if len(self.control_timing) == self.control_timing.maxlen:
+                    self.control_timing_dropped += 1
+                self.control_timing.append(json.loads(message.data))
+            if key == 'imu' and getattr(self, 'reward_imu', None) is not None:
+                q, a, w = message.orientation, message.linear_acceleration, message.angular_velocity
+                quaternion, raw, gyro = [q.x,q.y,q.z,q.w], [a.x,a.y,a.z], [w.x,w.y,w.z]
+                try:
+                    acceleration, _, _ = imu_features(raw, quaternion)
+                    if not np.isfinite(gyro).all():
+                        raise ValueError('Nonfinite IMU gyro')
+                    stamp = message.header.stamp.sec+message.header.stamp.nanosec*1e-9
+                    self.reward_imu.append(stamp, acceleration, dict(
+                        raw_acceleration=raw, quaternion=quaternion, gyro=gyro))
+                except ValueError as exc:
+                    self.reward_imu.fault = str(exc)
+
+    def configure_reward_samples(self, settings):
+        self.reward_imu = TimedSamples(settings['imu_max_gap_s'], settings['cutoff_hz'],
+            expected_period=settings.get('imu_period_s',.02))
+        self.reward_pose = TimedSamples(settings['pose_max_gap_s'], strict_duplicates=False)
+        self.reward_pose_timer = self.create_timer(.005, self.collect_reward_pose,
+            clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+    def collect_reward_pose(self):
+        if self.reference is None:
+            return
+        try:
+            transform = self.tf.lookup_transform('map', 'base_footprint', Time())
+        except TransformException:
+            return  # consume() sẽ phát hiện thiếu pose, không tạo số thay thế.
+        stamp = Time.from_msg(transform.header.stamp).nanoseconds*1e-9
+        with self.data_lock:
+            previous = self.reward_pose.last_received
+            if previous is not None and stamp == previous[0]:
+                return  # Polling TF lặp lại không phải một mẫu nguồn mới.
+        p, q = transform.transform.translation, transform.transform.rotation
+        norm = np.linalg.norm([q.x,q.y,q.z,q.w])
+        if not isfinite(norm) or norm < 1e-6:
+            with self.data_lock:
+                self.reward_pose.fault = 'Invalid map/base quaternion'
+            return
+        x,y,z,w = np.asarray([q.x,q.y,q.z,q.w])/norm
+        yaw = atan2(2*(w*z+x*y),1-2*(y*y+z*z))
+        points = self.reference_points
+        error, heading, progress, remaining = path_features(p.x,p.y,yaw,points)
+        with self.data_lock:
+            self.reward_pose.append(stamp,[error,heading],dict(
+                x=p.x,y=p.y,yaw=yaw,progress=progress,remaining=remaining,
+                episode_state=self.state.get('state')))
+            if self.state.get('state') == 'FOLLOWING':
+                self.mission_max_cross_track = max(self.mission_max_cross_track or 0.,abs(error))
+
+    def reset_reward_samples(self, start):
+        self.collect_reward_pose()
+        with self.data_lock:
+            self.reward_imu.reset(start)
+            self.reward_pose.reset(start)
+
+    def reward_samples_ready(self, end):
+        self.collect_reward_pose()
+        with self.data_lock:
+            return self.reward_imu.ready(end) and self.reward_pose.ready(end)
+
+    def take_reward_samples(self, start, end):
+        self.collect_reward_pose()
+        with self.data_lock:
+            try:
+                imu = self.reward_imu.consume(start,end)
+            except SensorWindowError as exc:
+                raise SensorWindowError(f'IMU: {exc}') from exc
+            try:
+                pose = self.reward_pose.consume(start,end)
+            except SensorWindowError as exc:
+                raise SensorWindowError(f'AMCL TF: {exc}') from exc
+        return dict(covered_s=end-start,imu_squared_s=imu['squared_integral'],
+                    pose_squared_s=pose['squared_integral']), dict(imu=imu,pose=pose)
+
+    def take_control_timing(self, start, end):
+        """Chẩn đoán 50 Hz trong (start,end], không gọi là đo mô-men thực."""
+        rows = []
+        with self.data_lock:
+            while self.control_timing and self.control_timing[0]['stamp_s'] <= end+1e-9:
+                row = self.control_timing.popleft()
+                if row['stamp_s'] > start+1e-9:
+                    rows.append(row)
+            dropped, self.control_timing_dropped = self.control_timing_dropped, 0
+        return rows, dropped
 
     def snapshot(self):
         with self.data_lock:
@@ -107,6 +263,7 @@ class Bridge(Node):
             raise RuntimeError('Reference path changed within the RL episode')
         with self.data_lock:
             self.reference, self.reference_hash = message, digest
+            self.reference_points = [(v.pose.position.x,v.pose.position.y) for v in message.poses]
 
     def command(self, values):
         self.residual_pub.publish(Float64MultiArray(data=[float(v) for v in values]))
@@ -120,7 +277,17 @@ class NinoResidualEnv(gym.Env):
         self.cfg = dict(config['environment'])
         self.cfg.setdefault('startup_progress_timeout', 15.0)
         self.cfg.setdefault('startup_attempts', 3)
+        for key in ('reference_path_file','effort_drive_config','nav2_params_file'):
+            if self.cfg.get(key) and not Path(self.cfg[key]).is_absolute():
+                self.cfg[key] = str((Path(__file__).resolve().parents[1]/self.cfg[key]).resolve())
         self.weights = dict(config['reward'])
+        self.sensor_processing = config.get('sensor_processing')
+        if self.weights.get('version') == 'integrated_tracking_vibration_v2':
+            if not self.cfg.get('synchronous_steps') or self.sensor_processing is None:
+                raise ValueError('Integrated reward requires synchronous_steps and sensor_processing')
+            for key in ('cross_track_ref_m','heading_ref_rad','ay_ref_m_s2','az_ref_m_s2'):
+                if not isfinite(self.weights[key]) or self.weights[key] <= 0:
+                    raise ValueError(f'{key} must be finite and positive')
         self.map_path = Path(map_path).expanduser().resolve()
         if not self.map_path.is_file():
             raise ValueError(f'Map not found: {self.map_path}')
@@ -134,7 +301,8 @@ class NinoResidualEnv(gym.Env):
             raise ValueError('First-stage residual_limit must be <= 0.3 N.m')
         self.run_dir = Path(run_dir).resolve()
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        self.guard = ResourceGuard(self.run_dir, self.cfg.get("resource_guard")) if self.cfg.get("benchmark_controller") else None
+        self.guard = ResourceGuard(self.run_dir, self.cfg.get("resource_guard")) if (
+            self.cfg.get("benchmark_controller") or self.cfg.get('synchronous_steps')) else None
         self.residual_enabled = residual_enabled
         self.action_space = gym.spaces.Box(-1.0, 1.0, (2,), dtype=np.float32)
         self.observation_space = gym.spaces.Box(-10.0, 10.0, (len(OBSERVATIONS),), dtype=np.float32)
@@ -154,6 +322,209 @@ class NinoResidualEnv(gym.Env):
         self.telemetry_lock = Lock()
         self.telemetry_last = None
         self.last_action = np.zeros(2, dtype=np.float32)
+        self.sync_transport = None
+        self.sync_stats_lock = Lock()
+        self.sync_command_lock = Lock()
+        self.sync_stats = None
+        self.sync_stats_topic = '/world/long_hall/stats'
+        self.sync_lease = None
+        self.sync_physical = None
+        self.sync_sequence = 0
+
+    def _sync_heartbeat(self):
+        """Lease không chạy vật lý; chỉ keepalive action trong cửa sổ đang step."""
+        with self.sync_command_lock:
+            if self.sync_lease is not None:
+                self.bridge.lease_pub.publish(String(data=json.dumps(self.sync_lease)))
+            if self.sync_physical is not None:
+                values = self.sync_physical if self.bridge.state.get('state') == 'FOLLOWING' else (0., 0.)
+                self.bridge.command(values)
+
+    def _sync_world_control(self, **fields):
+        from ros_gz_interfaces.srv import ControlWorld
+        request = ControlWorld.Request()
+        for key, value in fields.items():
+            setattr(request.world_control, key, value)
+        # ROS async qua bridge riêng: không block GIL của callback transport.
+        reply = self._result(self.sync_control.call_async(request), timeout=2.)
+        if not reply.success:
+            raise InfrastructureFault(f'Gazebo world-control request failed: {fields}')
+
+    def _sync_physics_snapshot(self):
+        with self.sync_stats_lock:
+            return dict(self.sync_stats) if self.sync_stats is not None else None
+
+    def _sync_set_phase(self, phase, sim_s, timeout=.5):
+        with self.sync_command_lock:
+            self.sync_sequence += 1
+            self.sync_lease = dict(phase=phase, sim_s=sim_s,
+                sequence=self.sync_sequence, episode_id=self.bridge.state['episode_id'])
+        self._sync_heartbeat()
+
+        def acknowledged():
+            data, *_ = self.bridge.snapshot()
+            ack = data.get('simulation_lease_ack')
+            return ack is not None and json.loads(ack.data) == self.sync_lease
+
+        self._wait(acknowledged, timeout=timeout)
+
+    def _sync_pause_barrier(self, expected_iteration=None):
+        """Boolean service reply chỉ nhận request; stats mới xác nhận hoàn tất."""
+        def paused():
+            stats = self._sync_physics_snapshot()
+            return (stats is not None and stats['paused']
+                    and (expected_iteration is None or stats['iterations'] >= expected_iteration)
+                    and abs(self.bridge.get_clock().now().nanoseconds*1e-9-stats['sim_s']) < 1e-8)
+        self._wait(paused, timeout=3.)
+        stats = self._sync_physics_snapshot()
+        if expected_iteration is not None and stats['iterations'] != expected_iteration:
+            raise InfrastructureFault('Gazebo advanced beyond the requested transition')
+        with self.sync_command_lock:
+            self.sync_physical = None
+        self._sync_set_phase('paused', stats['sim_s'])
+        self.sync_boundary = stats
+        return stats
+
+    def _sync_setup(self):
+        from ament_index_python.packages import get_package_share_directory
+        from xml.etree import ElementTree
+        from gz.transport13 import Node as TransportNode
+        from gz.msgs10.world_stats_pb2 import WorldStatistics
+        from ros_gz_interfaces.srv import ControlWorld
+        os.environ.setdefault('GZ_IP', '127.0.0.1')
+        sdf = Path(get_package_share_directory('nino_description'))/'worlds/long_hall.sdf'
+        physics_dt = float(ElementTree.parse(sdf).findtext('world/physics/max_step_size'))
+        self.sync_iterations = round(self.cfg['step_seconds']/physics_dt)
+        if self.sync_iterations < 1 or abs(self.sync_iterations*physics_dt-self.cfg['step_seconds']) > 1e-9:
+            raise ValueError('step_seconds must be an integer number of physics iterations')
+        self.sync_transport = TransportNode()
+        transport = self.sync_transport
+        self.sync_sequence = 0
+
+        def receive_stats(message, topic):
+            with self.sync_stats_lock:
+                if self.sync_transport is not transport:
+                    return  # Callback muộn của world/episode cũ.
+                if topic != self.sync_stats_topic:
+                    return
+                self.sync_stats = dict(paused=message.paused, iterations=message.iterations,
+                    sim_s=message.sim_time.sec+message.sim_time.nsec*1e-9,
+                    received_wall_s=monotonic())
+
+        self.sync_stats_topic = '/world/long_hall/stats'
+        self.sync_transport.subscribe(WorldStatistics, '/world/long_hall/stats',
+            lambda message: receive_stats(message, '/world/long_hall/stats'))
+        self._start('simulation_control_bridge', ['ros2', 'run', 'ros_gz_bridge',
+            'parameter_bridge', '/world/long_hall/control@ros_gz_interfaces/srv/ControlWorld',
+            '--ros-args', '-r', '__node:=rl_world_control_bridge'])
+        self.sync_control = self.bridge.create_client(ControlWorld, '/world/long_hall/control')
+        self._service_ready(self.sync_control)
+        self.sync_timer = self.bridge.create_timer(.02, self._sync_heartbeat,
+            clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self._wait(lambda: self._sync_physics_snapshot() is not None, timeout=3.)
+        # Gazebo Sim 8 giới hạn world/stats ở 10 Hz, còn /stats không throttle.
+        # Giữ nguyên nội dung proof paused/iterations/clock, chỉ giảm độ trễ nhận.
+        if self.cfg.get('sync_fast_statistics', True) and self._sync_root_stats_owned():
+            with self.sync_stats_lock:
+                self.sync_stats_topic = '/stats'
+                self.sync_stats = None
+            self.sync_transport.subscribe(WorldStatistics, '/stats',
+                lambda message: receive_stats(message, '/stats'))
+            self._wait(lambda: self._sync_physics_snapshot() is not None, timeout=3.)
+
+    def _sync_root_stats_owned(self):
+        root, _ = self.sync_transport.topic_info('/stats')
+        world, _ = self.sync_transport.topic_info('/world/long_hall/stats')
+        return same_world_statistics_publishers(root, world, self.sync_transport.topic_list())
+
+    def _sync_start(self):
+        self._sync_world_control(pause=True)
+        self._sync_pause_barrier()
+        self.bridge.control_timing_enabled = True
+
+    def _sync_prepare_action(self, physical):
+        if getattr(self,'sync_stats_topic',None) == '/stats' and not self._sync_root_stats_owned():
+            raise InfrastructureFault('Fast statistics publisher ownership changed')
+        stats = self._sync_physics_snapshot()
+        clock = self.bridge.get_clock().now().nanoseconds*1e-9
+        if (stats is None or not stats['paused'] or stats['iterations'] != self.sync_boundary['iterations']
+                or abs(clock-self.sync_boundary['sim_s']) > 1e-8):
+            raise InfrastructureFault('Simulation moved outside env.step')
+        # Vật lý và lease vẫn paused khi đợi truyền/nhận action. Ngân sách
+        # giao tiếp không phải thời hạn watchdog của lệnh tại controller.
+        budget = float(self.cfg['sensor_timeout'])
+        freshness = self.controller_residual_timeout
+        if not isfinite(budget) or budget <= 0:
+            raise InfrastructureFault('Invalid action acknowledgement wait budget')
+        with self.sync_command_lock:
+            self.sync_physical = np.asarray(physical).copy()
+        request_wall = monotonic()
+        deadline = request_wall+budget
+        self.bridge.command(physical)
+        limit = getattr(self,'controller_residual_limit',self.cfg['residual_limit'])
+
+        def received():
+            if not self.residual_enabled:
+                return True
+            if self.bridge.state.get('state') != 'FOLLOWING':
+                return True  # STOPPING/terminal không được nhận residual.
+            data, *_ = self.bridge.snapshot()
+            receipt = data.get('residual_receipt')
+            if receipt is None:
+                return False
+            try:
+                receipt = json.loads(receipt.data)
+                age = monotonic()-float(receipt['received_wall_s'])
+                return (0 <= age <= freshness
+                        and residual_receipt_matches(receipt,physical,limit,request_wall))
+            except (ValueError,TypeError,KeyError):
+                return False
+
+        def remaining():
+            seconds = deadline-monotonic()
+            if seconds <= 0:
+                raise RosWaitTimeout(f'Action acknowledgement deadline; see {self.session_dir}')
+            return seconds
+
+        try:
+            while True:
+                # Keepalive 20 ms đã publish cùng action; không thêm vòng gửi
+                # 500 Hz vào hàng đợi DDS trong khi chờ ACK.
+                self._wait(received, timeout=remaining())
+                self._sync_set_phase('stepping', clock, timeout=min(.5,remaining()))
+                if received():
+                    remaining()
+                    break
+                # Handshake lease có thể tốn wall time. ACK quá cũ không được
+                # dùng để chạy physics; quay về paused và đợi ACK mới có hạn.
+                self._sync_set_phase('paused', clock, timeout=min(.5,remaining()))
+        except RosWaitTimeout:
+            # Giữ chẩn đoán trước khi caller cleanup/destroy bridge.
+            data, _, _, _, state = self.bridge.snapshot()
+            evidence = dict(request_wall_s=request_wall,observed_wall_s=monotonic(),
+                deadline_wall_s=deadline,wait_budget_wall_s=budget,
+                residual_freshness_wall_s=freshness,lease=getattr(self,'sync_lease',None),
+                requested_residual=np.asarray(physical,dtype=float).tolist(),
+                controller_residual_limit=limit,
+                expected_receipt=np.clip(np.asarray(physical,dtype=float),-limit,limit).tolist(),
+                episode_state=state,physics=self._sync_physics_snapshot())
+            for key in ('residual_receipt','control_status'):
+                message = data.get(key)
+                try:evidence[key]=json.loads(message.data) if message is not None else None
+                except (ValueError,AttributeError):evidence[key]=repr(message)
+            try:
+                with (self.session_dir/'residual_ack_timeout.json').open('x') as stream:
+                    json.dump(evidence,stream,indent=2)
+            except OSError:
+                pass  # Không để lỗi ghi chẩn đoán ngăn cleanup an toàn.
+            raise
+        return request_wall
+
+    def _sync_advance(self):
+        expected = self.sync_boundary['iterations']+self.sync_iterations
+        self._sync_world_control(pause=True, multi_step=self.sync_iterations)
+        boundary = self._sync_pause_barrier(expected)
+        return boundary
 
     def _start(self, name, command):
         stream = (self.session_dir/(name+'.log')).open('w')
@@ -166,6 +537,10 @@ class NinoResidualEnv(gym.Env):
         while not predicate():
             if getattr(self, "guard", None) is not None: self.guard.check()
             if monotonic() > deadline:
+                # Callback có thể đến sau phép kiểm tra ở đầu vòng lặp nhưng
+                # trước khi kiểm tra deadline. Kiểm tra lại, không bỏ ACK mới.
+                if predicate():
+                    return
                 raise RosWaitTimeout(f'ROS timeout; see {self.session_dir}')
             if any(c.poll() is not None for c in self.children):
                 raise RuntimeError(f'Simulation/navigation process exited; see {self.session_dir}')
@@ -272,12 +647,18 @@ class NinoResidualEnv(gym.Env):
     def _reset_once(self):
         if self.closed:
             raise RuntimeError('Environment is closed')
+        # Chỉ trạng thái chẩn đoán; mỗi startup attempt bỏ mốc episode cũ.
+        self._transition_start_sim = None
+        self._previous_step_return_wall = None
+        self._timing_episode_step = 0
         self._cleanup()
         self._renew_ros_context()
         self.episode_index += 1
         self.session_dir = self.run_dir/f'episode_{self.episode_index:05d}_{datetime.now().strftime("%H%M%S_%f")}'
         self.session_dir.mkdir()
         self.bridge = Bridge(self.context, f'nino_rl_env_{self.episode_index}')
+        if getattr(self, 'sensor_processing', None) is not None:
+            self.bridge.configure_reward_samples(self.sensor_processing)
         self.executor.add_node(self.bridge)
         self.executor_error = None
         self.executor_thread = Thread(target=self._spin_ros, name='nino-rl-ros', daemon=True)
@@ -300,12 +681,17 @@ class NinoResidualEnv(gym.Env):
             self._start('simulation', simulation)
             startup_stage = 'simulation odometry/IMU'
             self._wait(lambda: 'odom' in self.bridge.data and 'imu' in self.bridge.data)
+            if self.cfg.get('synchronous_steps'):
+                startup_stage = 'synchronous simulation control bridge'
+                self._sync_setup()
             # Let control/bridge discovery settle before lifecycle bringup.
             settle = monotonic()
             self._wait(lambda: monotonic()-settle > 2.0)
             navigation = ['ros2', 'launch', 'nino_navigation', 'navigation.launch.py',
                         'rviz:=false', 'fixed_path:=true', 'map:='+str(self.map_path),
                         'max_path_deviation:='+str(self.cfg['max_path_deviation'])]
+            if self.cfg.get('synchronous_steps'):
+                navigation.append('synchronous_simulation:=true')
             for key, argument in [('nav2_params_file', 'params_file'),
                                   ('reference_path_file', 'reference_path_file')]:
                 if self.cfg.get(key):
@@ -326,9 +712,16 @@ class NinoResidualEnv(gym.Env):
             startup_stage = 'effort_drive residual parameter service'
             params = self.bridge.create_client(GetParameters, '/effort_drive/get_parameters')
             self._service_ready(params)
-            request = GetParameters.Request(names=['enable_residual', 'max_residual_torque'])
+            request = GetParameters.Request(names=['enable_residual', 'max_residual_torque',
+                                                  'residual_timeout'])
             values = self._result(params.call_async(request)).values
-            if values[0].bool_value != self.residual_enabled or values[1].double_value < self.cfg['residual_limit']:
+            self.controller_residual_limit = float(values[1].double_value)
+            self.controller_residual_timeout = float(values[2].double_value)
+            if (values[0].bool_value != self.residual_enabled
+                    or not isfinite(self.controller_residual_limit)
+                    or not isfinite(self.controller_residual_timeout)
+                    or self.controller_residual_timeout <= 0
+                    or self.controller_residual_limit < self.cfg['residual_limit']):
                 raise RuntimeError('Residual control configuration mismatch')
             if self.cfg.get('benchmark_controller'):
                 expected = self.cfg['benchmark_controller']
@@ -381,7 +774,13 @@ class NinoResidualEnv(gym.Env):
                        ('imu', 'odom', 'joints', 'cmd', 'base', 'residual', 'total')))
             self.last_action = np.zeros(2, dtype=np.float32)
             observation, info = self._fresh_observation()
+            if self.cfg.get('synchronous_steps'):
+                self._sync_start()
+                observation, info = self._fresh_observation()
             self.start_sim = self.bridge.get_clock().now().nanoseconds*1e-9
+            if getattr(self, 'sensor_processing', None) is not None:
+                self.bridge.reset_reward_samples(self.start_sim)
+            self._reset_transition_timing(self.start_sim, monotonic())
             self.previous_progress = info['progress']
             self.finished = False
             self.records = (self.session_dir/'steps.jsonl').open('w')
@@ -390,6 +789,9 @@ class NinoResidualEnv(gym.Env):
                 self.telemetry_last = None
                 self.bridge.create_timer(0.02, self._record_benchmark)
             return observation, info
+        except SensorWindowError as exc:
+            self._cleanup()
+            raise InfrastructureFault(f'Source sensor data unavailable at reset: {exc}') from exc
         except RosWaitTimeout as exc:
             self._cleanup()
             if not goal_submitted:
@@ -580,9 +982,17 @@ class NinoResidualEnv(gym.Env):
             raise RosWaitTimeout(f'{exc}; last observation error: {last_error}') from exc
         return captured[0]
 
+    def _reset_transition_timing(self, start_sim, start_wall):
+        """Cặp mốc tại start_sim đã có; không di chuyển gốc episode/observation."""
+        self._transition_start_sim = start_sim
+        self._previous_step_return_wall = start_wall
+        self._timing_episode_step = 0
+
     def step(self, action):
+        step_entry_wall = monotonic()
         if self.finished or self.bridge is None:
             raise RuntimeError('Call reset before step')
+        step_entry_sim = self.bridge.get_clock().now().nanoseconds*1e-9
         action = np.asarray(action, dtype=np.float32)
         if action.shape != (2,) or not np.all(np.isfinite(action)):
             self.bridge.command([0, 0])
@@ -591,15 +1001,47 @@ class NinoResidualEnv(gym.Env):
         physical = action*self.cfg['residual_limit'] if self.residual_enabled else np.zeros(2)
         before = self.bridge.get_clock().now().nanoseconds*1e-9
         previous_action = self.last_action.copy()
-        self.bridge.command(physical)
+        action_request_sim = self.bridge.get_clock().now().nanoseconds*1e-9
         try:
-            self._wait(lambda: self.result_future.done() or
-                       self.bridge.get_clock().now().nanoseconds*1e-9-before >= self.cfg['step_seconds'],
-                       timeout=5.0, residual=physical)
+            if self.cfg.get('synchronous_steps'):
+                action_receipt_request_wall = self._sync_prepare_action(physical)
+            else:
+                self.bridge.command(physical)
+        except RosWaitTimeout as exc:
+            self._cleanup()
+            raise InfrastructureFault(f'Residual/lease acknowledgement timeout: {exc}') from exc
+        except BaseException:
+            self._cleanup()
+            raise
+        action_publish_return_sim = self.bridge.get_clock().now().nanoseconds*1e-9
+        try:
+            if self.cfg.get('synchronous_steps'):
+                boundary = self._sync_advance()
+            else:
+                self._wait(lambda: self.result_future.done() or
+                           self.bridge.get_clock().now().nanoseconds*1e-9-before >= self.cfg['step_seconds'],
+                           timeout=5.0, residual=physical)
+            if getattr(self, 'sensor_processing', None) is not None:
+                end = self.bridge.get_clock().now().nanoseconds*1e-9
+                self._wait(lambda: self.bridge.reward_samples_ready(end),
+                           timeout=self.cfg['sensor_timeout'])
             self.last_action = action if self.residual_enabled else np.zeros(2)
             observation, info = self._fresh_observation(residual=physical)
             now = self.bridge.get_clock().now().nanoseconds*1e-9
+            transition_end_wall = monotonic()
             dt = max(now-before, 1e-6)
+            if self.cfg.get('synchronous_steps'):
+                if abs((now-before)-self.cfg['step_seconds']) > 1e-8:
+                    raise InfrastructureFault('Synchronous transition duration differs from physics request')
+                info.update(synchronous_transition=True, physics_iterations=self.sync_iterations,
+                    physics_statistics_topic=getattr(self,'sync_stats_topic',None),
+                    physics_end_iteration=boundary['iterations'],
+                    action_receipt_request_wall_s=action_receipt_request_wall,
+                    residual_receipt=json.loads(self.bridge.snapshot()[0]['residual_receipt'].data)
+                        if self.residual_enabled else None)
+                samples, dropped = self.bridge.take_control_timing(before, now)
+                info.update(control_timing_samples=samples, control_timing_dropped=dropped,
+                    control_timing_source='controller diagnostics 50 Hz; cycle counter covers 1 kHz watchdog')
             terminated = self.result_future.done()
             truncated = not terminated and now-self.start_sim >= self.cfg['max_episode_seconds']
             outcome = None
@@ -610,25 +1052,76 @@ class NinoResidualEnv(gym.Env):
             elif truncated:
                 outcome = 'TIME_LIMIT'
                 self._cancel()
+            integrals = None
+            if getattr(self, 'sensor_processing', None) is not None:
+                integrals, windows = self.bridge.take_reward_samples(before,now)
+                info.update(sensor_windows=windows,reward_integrals=integrals,
+                            mission_max_cross_track_m=self.bridge.mission_max_cross_track)
+                # Pose không lọc: filtered trùng values, không ghi lặp vào log mới.
+                for sample in [windows['pose']['left_sample'],*windows['pose']['samples']]:
+                    sample.pop('filtered',None)
+                if self.weights.get('version') == 'integrated_tracking_vibration_v2':
+                    samples=info.get('control_timing_samples',[])
+                    if samples:
+                        keys=('velocity_kp','velocity_ki','velocity_kd')
+                        info['controller_gains']={key:samples[-1][key] for key in keys}
+                        for sample in samples:
+                            for key in (*keys,'derivative_alpha'):
+                                sample.pop(key,None)
+            reward_outcome = outcome
+            if self.weights.get('version') == 'integrated_tracking_vibration_v2' and outcome:
+                pose_age = now-info['amcl_stamp_s']
+                if not -1e-9 <= pose_age <= self.sensor_processing['pose_max_gap_s']+1e-9:
+                    raise SensorWindowError('Terminal AMCL estimate missing/stale/future')
+                xy = float(np.hypot(info['amcl_x']-self.cfg['goal_x'],info['amcl_y']-self.cfg['goal_y']))
+                yaw = abs(float(np.arctan2(np.sin(info['amcl_yaw']),np.cos(info['amcl_yaw']))))
+                task = mission_conditions(outcome,xy,yaw,self.bridge.mission_max_cross_track)
+                if task['mission_pass'] is None:
+                    raise SensorWindowError('Missing mandatory terminal mission evidence')
+                info.update(**task,terminal_clock_s=info['amcl_stamp_s'],terminal_decision_clock_s=now,
+                    terminal_measurement_method='latest causal AMCL TF at terminal; bounded source age',
+                    amcl_goal_xy_m=xy,amcl_goal_yaw_rad=yaw,
+                    terminal_pose_age_s=pose_age)
+                reward_outcome = 'SUCCEEDED' if task['mission_pass'] else 'FAILED'
             reward, terms = calculate_reward(
                 self.previous_progress, info['progress'], info['cross_track'], info['heading_error'],
-                np.asarray(info['acceleration']), self.last_action, previous_action, dt, outcome, self.weights)
+                np.asarray(info['acceleration']), self.last_action, previous_action, dt, reward_outcome,
+                self.weights, **(dict(integrals=integrals) if integrals is not None else {}))
             self.previous_progress = info['progress']
             info.update(outcome=outcome, reward_terms=terms, simulation_time=now-self.start_sim,
-                        step_duration=dt,
+                        step_duration=dt,reward_version=self.weights.get('version','legacy_v1'),
                         action=self.last_action.tolist(), commanded_residual=physical.tolist())
+            info.update(transition_fields(
+                start_sim=self._transition_start_sim, entry_sim=step_entry_sim,
+                reward_start_sim=before, request_sim=action_request_sim,
+                publish_return_sim=action_publish_return_sim, end_sim=now,
+                previous_return_wall=self._previous_step_return_wall,
+                entry_wall=step_entry_wall, end_wall=transition_end_wall, reward_dt=dt))
+            info.update(timing_episode_index=self.episode_index,
+                        timing_episode_step=self._timing_episode_step+1,
+                        outside_step_wall_origin=('episode_start_during_reset'
+                            if self._timing_episode_step==0 else 'previous_step_return'))
             if self.telemetry is not None and (terminated or truncated):
-                info.update(terminal_clock_s=now,simulation_origin_clock_s=self.start_sim,
+                info.update(simulation_origin_clock_s=self.start_sim,
                             pose_samples_synchronized=False)
-                info['terminal_support'],info['terminal_sync_status']=self._terminal_pose_support(now)
-            self.records.write(json.dumps(info)+'\n')
+                info.setdefault('terminal_clock_s',now)
+                info['terminal_support'],info['terminal_sync_status']=self._terminal_pose_support(info['terminal_clock_s'])
+            self.records.write(json.dumps(info,separators=(',',':'),allow_nan=False)+'\n')
             self.records.flush()
             if self.telemetry is not None and (terminated or truncated):
                 self._write_telemetry(info)
             self.finished = terminated or truncated
             if self.finished:
                 self.bridge.command([0, 0])
+            # now vẫn là mốc sim tiếp theo. Wall lấy sát return, sau reward/log/
+            # stop command: outside_step_wall không chứa bookkeeping của step này.
+            self._transition_start_sim = now
+            self._timing_episode_step += 1
+            self._previous_step_return_wall = monotonic()
             return observation, float(reward), terminated, truncated, info
+        except SensorWindowError as exc:
+            self._cleanup()
+            raise InfrastructureFault(f'Source sensor interval invalid: {exc}') from exc
         except RosWaitTimeout as exc:
             self._cleanup()
             raise InfrastructureFault(f'ROS data/clock timeout during episode: {exc}') from exc
@@ -649,6 +1142,30 @@ class NinoResidualEnv(gym.Env):
                 pass  # Cleanup also terminates our processes; controller watchdog remains active.
 
     def _cleanup(self):
+        # Hủy action cần /clock chạy; unpause trước logic cancel/stop hiện có.
+        if getattr(self, 'sync_transport', None) is not None:
+            try:
+                try:
+                    if self.bridge is not None:
+                        self._sync_set_phase('stepping', self.bridge.get_clock().now().nanoseconds*1e-9)
+                finally:
+                    self._sync_world_control(pause=False)
+            except Exception as exc:
+                # Không để lỗi transport ngăn kill/join các child thuộc env.
+                try:
+                    with (self.run_dir/'sync_cleanup_errors.jsonl').open('a') as stream:
+                        stream.write(json.dumps(dict(reason=str(exc),
+                            session=str(getattr(self, 'session_dir', ''))))+'\n')
+                except OSError:
+                    pass  # Lỗi ghi log cũng không được ngăn teardown.
+            finally:
+                with self.sync_command_lock:
+                    self.sync_physical = self.sync_lease = None
+                self.sync_transport.unsubscribe('/world/long_hall/stats')
+                if getattr(self, 'sync_stats_topic', None) == '/stats':
+                    self.sync_transport.unsubscribe('/stats')
+                self.sync_transport = None
+                self.sync_stats = None
         self._cancel()
         for child in reversed(self.children):
             if child.poll() is None:

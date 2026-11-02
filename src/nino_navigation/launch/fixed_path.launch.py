@@ -42,7 +42,9 @@ def bringup(context):
                  FindPackageShare('nino_navigation'), 'config', 'episode.yaml']), sim,
                  {'max_path_deviation': ParameterValue(
                      LaunchConfiguration('max_path_deviation'), value_type=float),
-                  'reference_path_file': LaunchConfiguration('reference_path_file')}]),
+                  'reference_path_file': LaunchConfiguration('reference_path_file'),
+                  'synchronous_simulation': ParameterValue(
+                      LaunchConfiguration('synchronous_simulation'), value_type=bool)}]),
     ])
     return actions
 
@@ -53,6 +55,7 @@ def generate_launch_description():
         DeclareLaunchArgument('use_sim_time', default_value='true'),
         DeclareLaunchArgument('max_path_deviation', default_value='0.20'),
         DeclareLaunchArgument('reference_path_file', default_value=''),
+        DeclareLaunchArgument('synchronous_simulation', default_value='false'),
         DeclareLaunchArgument('params_file', default_value=PathJoinSubstitution([
             FindPackageShare('nino_navigation'), 'config', 'nav2.yaml'])),
         OpaqueFunction(function=bringup),

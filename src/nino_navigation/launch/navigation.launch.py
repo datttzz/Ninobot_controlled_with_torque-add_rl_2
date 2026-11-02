@@ -26,6 +26,7 @@ def launch_navigation(context):
                 "params_file": LaunchConfiguration("params_file"),
                 "max_path_deviation": LaunchConfiguration("max_path_deviation"),
                 "reference_path_file": LaunchConfiguration("reference_path_file"),
+                "synchronous_simulation": LaunchConfiguration("synchronous_simulation"),
             }.items(),
         )]
     return [IncludeLaunchDescription(
@@ -54,6 +55,7 @@ def generate_launch_description():
                               description="Plan once per episode; false restores standard Nav2 replanning"),
         DeclareLaunchArgument("max_path_deviation", default_value="0.20"),
         DeclareLaunchArgument('reference_path_file', default_value=''),
+        DeclareLaunchArgument('synchronous_simulation', default_value='false'),
         DeclareLaunchArgument("params_file", default_value=PathJoinSubstitution([
             share, "config", "nav2.yaml"
         ])),

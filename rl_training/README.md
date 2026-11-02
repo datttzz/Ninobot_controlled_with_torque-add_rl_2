@@ -51,26 +51,82 @@ Thứ tự chính xác ở `ros_env.py: OBSERVATIONS` và được lưu trong me
 **Action** là hai số trong `[-1, 1]`, tương ứng mô-men bù tối đa ±0,3 N·m.
 SAC không thay đích, đường hay lệnh vận tốc Nav2.
 
-**Reward** là điểm để policy học. Trong `features.py`:
+**Reward mới** (`integrated_tracking_vibration_v2`) trong `features.py`:
 
 ```text
 r = 20 × tiến triển dọc đường
-    - dt × (8 × lỗi ngang² + 0,5 × lỗi góc²
-            + 0,02 × ||gia tốc đã trừ trọng lực||²
-            + 0,01 × ||action||² + 0,05)
+    - 0,5 × ∫[(e_y/0,05)² + (heading/0,25)²] dt
+    - 0,5 × ∫[(a_y_lọc/1,4171559)² + (a_z_lọc/1,9497317)²] dt
+    - dt × (0,01 × ||action||² + 0,05)
     - 0,01 × ||action - action_trước||²
-    + 30 nếu thành công, -30 nếu thất bại hoặc hết thời gian
+    + 30 nếu task-pass, -30 nếu thất bại task hoặc hết thời gian
 ```
 
-Tiến triển được tính từ vị trí chiếu lên đường trong `map`, không phải chỉ
-quãng đường bánh quay. Mức thưởng/phạt này là điểm khởi đầu cần kiểm chứng,
-không phải bộ trọng số tối ưu. Bài thực hành cho bạn: xem từng thành phần trong
-`steps.jsonl`, giải thích vì sao policy đứng yên không thể nhận thưởng dương.
+`a_y/a_z` được trừ trọng lực bằng quaternion **cùng mẫu IMU**, rồi lọc causal
+bậc một 5 Hz với `alpha=tau/(tau+dt nguồn)`, `tau=1/(2*pi*5)`.
+Hai thang gia tốc là RMS gộp hai lượt PI (98,8 giây), được khóa một lần:
+`runs/integrated_reward_20261102/normalization.json`. Đây là chuẩn hóa từ baseline,
+không là thông số tối ưu. `0,05 m` là lựa chọn thiết kế; `0,25 rad` lấy từ
+ngưỡng hướng nhiệm vụ. Hai nhóm tracking/vibration cùng weight=1 chỉ là điểm
+khởi đầu, không bảo đảm cả hai cùng cải thiện. Không đưa jerk vào reward.
 
-Mỗi step khoảng 0,1 giây mô phỏng. Phần bù được phát lại trong lúc chờ step.
-Nếu việc cập nhật mạng lâu hơn watchdog, hệ thống tự quay về điều khiển nền.
+Tích phân dùng từng mẫu nguồn theo ZOH causal: mẫu tại t đại diện `[t,t_next)`;
+biên trái được giữ tối đa 0,03 s với IMU và 0,06 s với pose. Cửa sổ log ghi
+`left_sample`, mẫu mới, tích phân, duplicate/revision/overflow. Mẫu đúng biên
+phải được giữ làm seed cửa sổ sau, không tính lặp. Không nhân dt thêm lần nữa.
+Thiếu dữ liệu, timestamp lùi/conflict hay overflow là lỗi hạ tầng, không tạo 0.
+Pose dùng TF `map→base_footprint`, là ước lượng AMCL+encoder. Polling pose lặp
+không tạo thêm mẫu; lấy giá trị đầu tiên thấy tại mỗi stamp, không sửa lịch sử
+bằng hiệu chỉnh AMCL đến muộn. Observation 23D vẫn dùng IMU tức thời như cũ.
+
+Task-pass yêu cầu Nav2 SUCCEEDED, pose AMCL mới nhất tại terminal (tuổi nguồn
+không quá 0,06 s) đạt xy≤0,25 m và |yaw|≤0,25 rad, max lệch trong FOLLOWING
+≤0,20 m. Ghi riêng `outcome` Nav2, `amcl_task_pass`, `mission_pass`. Terminal
+lấy cố định một pose nguồn sau nhận kết quả, không chọn pose có lỗi nhỏ nhất.
+Ghi cả clock quyết định và stamp pose; không coi AMCL là vị trí thực tuyệt đối.
+
+Reward cũ vẫn được giữ trong nhánh `legacy_v1` để đọc/config lịch sử. **Không
+resume replay/model reward cũ sang reward mới; không so điểm hai version như
+cùng thang đo.** Tiến triển vẫn là hình chiếu lên đường trong map, không phải
+quãng đường bánh quay.
+
+Mỗi step là 0,1 giây **thực đo bằng simulation clock**, có xác nhận iteration
+Gazebo; vật lý pause giữa các step, kể cả lúc optimizer học. Watchdog phần bù
+vẫn 0,2 giây monotonic; phải nhận action mới trước khi step tiếp. Mất heartbeat
+chủ pause hoặc thiếu cảm biến khi đang chạy vẫn dừng. Xem [timing](TRANSITION_TIMING.md).
 Môi trường theo API [Gymnasium](https://gymnasium.farama.org/introduction/create_custom_env/),
 SAC dùng [Stable-Baselines3 2.7.1](https://stable-baselines3.readthedocs.io/en/v2.7.1/modules/sac.html).
+
+## Train mới, ba mốc và sàng lọc
+
+Giữ nguyên hyperparameter SAC/network. Pilot mới phải qua 1000 step để kiểm tra
+lúc optimizer cập nhật; không dùng mode smoke thay kiến trúc. Khi pilot đã đạt,
+có thể tiếp tục đúng model/replay và config mới đó:
+
+```bash
+python rl_training/long_run.py \
+  --resume-train-run /duong/dan/pilot_reward_moi_da_kiem_chung \
+  --map "$PWD/maps/hall_01.yaml" \
+  --output "$PWD/rl_training/runs/CHUOI_CHAY_MOI" \
+  --steps 100000 --evaluate-milestones --episodes 3 --device cuda
+```
+
+Luồng này mở rộng `long_run.py` hiện có, dùng lại `train.py` và
+`run_ablation_suite.py --modes SAC`. Chạy tuần tự train→evaluate deterministic
+3 lượt ở 50k→resume 70k→evaluate→resume 100k→evaluate, chỉ một Gazebo.
+Checkpoint đọc `num_timesteps` thật, sau gradient cuối và đóng session trước
+khi serialize. Bundle `checkpoints/step_N/` chứa model, replay, config, metadata
+và SHA/count trong `checkpoint.json`; các bytes model/replay mới được khóa chỉ
+đọc. Link `model.zip/replay_buffer.pkl` tại root trỏ bundle cuối để không chiếm
+đĩa hai lần. Không ghi đè kết quả cũ. `status.json` ghi đường dẫn/chặng/command;
+`screening_summary.csv/json` dùng metrics hiện có, giữ mọi failure và audit lỗi
+hạ tầng. ResourceGuard giữ ngưỡng dừng RAM/đĩa/nhiệt như trước.
+
+Đánh giá dùng toàn bộ cửa sổ IMU/pose ghi bởi callback, cùng lọc 5 Hz khi train.
+Jerk đánh giá là đạo hàm a_z đã lọc theo dt nguồn; không là thành phần reward.
+Cửa sổ gờ để N/A khi chưa có tâm gờ xác minh trong map, không gán world→map.
+Ba lượt mỗi mốc chỉ sàng lọc; xem task-pass, tracking và vibration riêng,
+không chọn model tốt nhất chỉ theo tổng reward.
 
 ## 1. Chuẩn bị môi trường
 

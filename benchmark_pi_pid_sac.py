@@ -38,6 +38,8 @@ METRICS = {
  'amcl_heading_rmse_rad':('2. Bám đường','AMCL: RMSE lỗi hướng','rad','min'),
  'az_rms_m_s2':('3. IMU','RMS a_z đã trừ trọng lực','m/s²','min'),
  'az_peak_m_s2':('3. IMU','Peak |a_z| đã trừ trọng lực','m/s²','min'),
+ 'ay_rms_m_s2':('3. IMU','RMS a_y lọc theo timestamp nguồn','m/s²','min'),
+ 'ay_p95_m_s2':('3. IMU','P95 |a_y| lọc trong episode','m/s²','min'),
  'roll_rate_rms_rad_s':('3. IMU','RMS vận tốc góc roll, body p','rad/s','min'),
  'pitch_rate_rms_rad_s':('3. IMU','RMS vận tốc góc pitch, body q','rad/s','min'),
  'jerk_rms_m_s3':('3. IMU','RMS jerk z, lọc 5 Hz','m/s³','min'),
@@ -46,6 +48,8 @@ METRICS = {
  'torque_rms_nm':('5. Chấp hành','RMS lệnh mô-men tổng, trung bình hai bánh','N·m','min'),
  'torque_peak_nm':('5. Chấp hành','Peak |lệnh mô-men tổng| trên hai bánh','N·m','min'),
  'sac_contribution_pct':('5. Chấp hành','Đóng góp |SAC| / (|PI| + |SAC|)','%',None),
+ 'residual_requested_rms_nm':('5. Chấp hành','RMS residual được yêu cầu','N·m',None),
+ 'residual_accepted_rms_nm':('5. Chấp hành','RMS residual sau gate, trước slew','N·m',None),
  'slew_limit_pct':('5. Chấp hành','Chu kỳ chạm giới hạn slew trên hai bánh','%','min'),
  'saturation_pct':('5. Chấp hành','Chu kỳ bão hòa mô-men trên hai bánh','%','min'),
 }
@@ -270,7 +274,7 @@ def episode_metrics(rows, reference, centers=(), radius=0.5):
     if not source['complete'] and status['mission_pass'] is None:
         missing['mission_success_pct']='Incomplete AMCL source-time coverage or missing terminal bracket'
     last=source['samples'][-1].tolist() if len(source['samples']) else None
-    return dict(outcome=outcome,reason=rows[-1].get('reason',''),task_status=status,
+    result = dict(outcome=outcome,reason=rows[-1].get('reason',''),task_status=status,
                 mission_failure_reasons=mission_reasons(metrics,outcome),metrics=metrics,windows=windows,
                 measurement_basis='AMCL_IMU_ENCODER_v1',
                 source_measurements=dict(amcl=dict(time_basis='own absolute ROS timestamps',coverage=source['coverage'],
@@ -282,6 +286,102 @@ def episode_metrics(rows, reference, centers=(), radius=0.5):
                 coverage=dict(amcl=source['coverage'],imu=imu['coverage'],controller=control['coverage'],odom=odom['coverage'],
                     az=float(imu_weights[np.isfinite(az)].sum()/imu_weights.sum()) if imu_weights.sum() else 0.,
                     jerk=float(imu_weights[np.isfinite(jerk)].sum()/imu_weights.sum()) if imu_weights.sum() else 0.))
+    if all('sensor_windows' in row for row in rows):
+        return integrated_window_metrics(result,rows,reference,centers,radius)
+    return result
+
+
+def integrated_window_metrics(result, rows, reference, centers=(), radius=.5):
+    """Đọc mẫu callback thật và tích phân đã ghi, không dùng timer như IMU đầy đủ."""
+    metrics=result['metrics']; duration=sum(r['reward_integrals']['covered_s'] for r in rows)
+    first=rows[0]['sensor_windows']['imu']['start_sim_s']
+    last=rows[-1]['sensor_windows']['imu']['end_sim_s']
+    imu,poses,controls={},{},{}
+    held_values=[];held_weights=[];held_gyro=[]
+    for row in rows:
+        for key,target in [('imu',imu),('pose',poses)]:
+            window=row['sensor_windows'][key]
+            if window['dropped'] or abs(window['covered_s']-row['reward_integrals']['covered_s'])>1e-8:
+                raise ValueError('Invalid source window coverage')
+            samples=[window['left_sample'],*window['samples']]
+            for i,sample in enumerate(samples):
+                target[sample['stamp_s']]=sample
+                if key=='imu':
+                    right=samples[i+1]['stamp_s'] if i+1<len(samples) else window['end_sim_s']
+                    weight=max(0.,min(right,window['end_sim_s'])-max(sample['stamp_s'],window['start_sim_s']))
+                    if weight:
+                        held_values.append(sample['filtered']);held_weights.append(weight);held_gyro.append(sample['gyro'])
+        for sample in row.get('control_timing_samples',[]):controls[sample['stamp_s']]=sample
+    if abs(sum(held_weights)-duration)>1e-7:raise ValueError('IMU held intervals do not cover physical duration')
+    iv=[imu[t] for t in sorted(imu)];pv=[poses[t] for t in sorted(poses) if first<=t<=last]
+    it=np.array([s['stamp_s'] for s in iv]);acc=np.array([s['filtered'] for s in iv])
+    pt=np.array([s['stamp_s'] for s in pv]);error=np.array([s['values'][0] for s in pv])
+    heading=np.array([s['values'][1] for s in pv]);progress=np.array([s['progress'] for s in pv])
+    dt=np.diff(it);jerk=np.r_[np.nan,np.diff(acc[:,2])/dt]
+    jw=np.r_[0.,np.maximum(0.,np.minimum(it[1:],last)-np.maximum(it[:-1],first))]
+    pose_energy=np.sum([r['reward_integrals']['pose_squared_s'] for r in rows],axis=0)
+    imu_energy=np.sum([r['reward_integrals']['imu_squared_s'] for r in rows],axis=0)
+    pv_values=[];pv_weights=[]
+    for row in rows:
+        w=row['sensor_windows']['pose']; ss=[w['left_sample'],*w['samples']]
+        for i,s in enumerate(ss):
+            right=ss[i+1]['stamp_s'] if i+1<len(ss) else w['end_sim_s']
+            weight=max(0.,min(right,w['end_sim_s'])-max(s['stamp_s'],w['start_sim_s']))
+            if weight:pv_values.append(s['values']);pv_weights.append(weight)
+    values=np.array(held_values);gyro=np.array(held_gyro);pe=np.array(pv_values)
+    metrics.update(amcl_rmse_m=float(np.sqrt(pose_energy[0]/duration)),
+        amcl_heading_rmse_rad=float(np.sqrt(pose_energy[1]/duration)),
+        amcl_p95_m=percentile(np.abs(pe[:,0]),weights=pv_weights),amcl_max_m=peak(pe[:,0]),
+        ay_rms_m_s2=float(np.sqrt(imu_energy[1]/duration)),
+        ay_p95_m_s2=percentile(np.abs(values[:,1]),weights=held_weights),
+        az_rms_m_s2=float(np.sqrt(imu_energy[2]/duration)),az_peak_m_s2=peak(values[:,2]),
+        roll_rate_rms_rad_s=rms(gyro[:,0],held_weights),pitch_rate_rms_rad_s=rms(gyro[:,1],held_weights),
+        jerk_rms_m_s3=rms(jerk,jw),jerk_p95_m_s3=percentile(np.abs(jerk),weights=jw))
+    terminal=rows[-1]
+    if terminal.get('outcome'):
+        for key in ('amcl_goal_xy_m','amcl_goal_yaw_rad'):metrics[key]=terminal.get(key)
+        maximum=terminal.get('mission_max_cross_track_m')
+        task=mission_conditions(terminal['outcome'],metrics['amcl_goal_xy_m'],metrics['amcl_goal_yaw_rad'],maximum)
+        result['task_status']=task
+        metrics['mission_success_pct']=None if task['mission_pass'] is None else 100.*task['mission_pass']
+        metrics['completion_time_s']=result['duration_s'] if task['mission_pass'] else None
+        metrics['amcl_violation_pct']=metrics['deviation_violation_pct']=None if maximum is None else 100.*(maximum>MAX_DEVIATION)
+    cv=[controls[t] for t in sorted(controls)]
+    if len(cv)>=2:
+        ct=np.array([s['stamp_s'] for s in cv]);cw=np.diff(ct,prepend=ct[0])
+        torque=np.array([s['final_torque_command'] for s in cv]);vel=np.array([s['wheel_velocity'] for s in cv])
+        target=np.array([s['wheel_target'] for s in cv]);residual=np.array([s['residual_accepted_before_slew'] for s in cv])
+        requested=np.array([s['residual_requested'] for s in cv])
+        metrics.update(torque_rms_nm=rms(np.sqrt(np.mean(torque**2,axis=1)),cw),torque_peak_nm=peak(torque),
+            wheel_rmse_rad_s=rms(np.sqrt(np.mean((vel-target)**2,axis=1)),cw),
+            residual_requested_rms_nm=rms(np.sqrt(np.mean(requested**2,axis=1)),cw),
+            residual_accepted_rms_nm=rms(np.sqrt(np.mean(residual**2,axis=1)),cw))
+        if all('base_torque_command' in s for s in cv):
+            base=np.array([s['base_torque_command'] for s in cv]);den=np.sum(np.abs(base)+np.abs(residual),axis=1)
+            ratio=np.divide(np.sum(np.abs(residual),axis=1),den,out=np.full(len(cv),np.nan),where=den>1e-6)
+            contribution=weighted(ratio,cw);metrics['sac_contribution_pct']=None if contribution is None else 100*contribution
+        else:metrics['sac_contribution_pct']=None
+        result['trace'].update(torque_left=resample_signal(ct,torque[:,0],pt).tolist(),
+                               torque_right=resample_signal(ct,torque[:,1],pt).tolist())
+    az_pose=resample_signal(it,acc[:,2],pt,max_gap=.03);j_pose=resample_signal(it,jerk,pt,max_gap=.03)
+    result['trace'].update(t=(pt-first).tolist(),s=progress.tolist(),x=[s['x'] for s in pv],
+        y=[s['y'] for s in pv],error=error.tolist(),az=az_pose.tolist(),jerk=j_pose.tolist())
+    points=np.array([[p['x'],p['y']] for p in reference['poses']])
+    _,_,centers_s=projection(np.array(centers),np.zeros(len(centers)),np.zeros(len(centers)),points)
+    # Vị trí tâm gờ vẫn phải do nguồn map đã xác minh cung cấp.
+    pw=np.diff(pt,prepend=pt[0]);speed=resample_signal(array(rows,'odom_stamp_s'),np.abs(array(rows,'body_speed_m_s')),pt)
+    result['windows']=window_metrics(pt,progress,error,az_pose,j_pose,speed,pw,centers_s,radius)
+    result['coverage'].update(amcl=1.,imu=1.,az=1.,jerk=float(jw[np.isfinite(jerk)].sum()/duration))
+    result['source_measurements']['amcl'].update(complete=True,coverage=1.,time_basis='bounded causal ZOH on recorded source timestamps')
+    result['measurement_basis']='AMCL_IMU_ENCODER_integrated_v2'
+    result['imu_method']='gravity removed per paired quaternion; causal first-order 5 Hz; jerk=diff(filtered az)/source dt'
+    mission_metrics=dict(metrics)
+    if terminal.get('mission_max_cross_track_m') is not None:
+        mission_metrics['amcl_max_m']=terminal['mission_max_cross_track_m']
+    result['mission_failure_reasons']=mission_reasons(mission_metrics,result['outcome'])
+    result['mission_deviation_basis']='maximum AMCL cross-track during FOLLOWING; tracking statistics include stopping'
+    result['missing_reasons']=missing_reasons(metrics,rows)
+    return result
 
 
 def mission_reasons(metrics,outcome):
@@ -413,7 +513,8 @@ def load_group(folder,label,centers,radius):
     if label=='PI_SAC' and metadata.get('deterministic') is False:raise ValueError('SAC evaluation phải deterministic')
     episodes,audit=[],[]
     for directory in sorted(p for p in folder.glob('episode_*') if p.is_dir()):
-        path=next((directory/name for name in ('telemetry.jsonl','steps.jsonl','telemetry.csv')
+        names=('steps.jsonl','telemetry.jsonl','telemetry.csv') if config.get('reward',{}).get('version')=='integrated_tracking_vibration_v2' else ('telemetry.jsonl','steps.jsonl','telemetry.csv')
+        path=next((directory/name for name in names
                    if (directory/name).is_file()),None)
         if path is None or not path.stat().st_size:
             audit.append(dict(kind='startup_without_samples',source=str(directory)));continue

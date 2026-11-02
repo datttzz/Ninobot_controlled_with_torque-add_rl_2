@@ -56,21 +56,37 @@ def signature(group):
         group['metadata'].get('map'), group['reference']], sort_keys=True)
 
 
-def read_groups(output):
-    requests = [('PI', 'baselines/PI', 'PI'), ('PID', 'baselines/PID', 'PID')]
-    requests += [(f'PI + SAC {steps//1000}k', f'sac_{steps}/PI_SAC', 'PI_SAC') for steps in SOURCES]
+def read_groups(output, directories=None):
+    if directories is None:
+        requests = [('PI', output/'baselines/PI', 'PI', None),
+                    ('PID', output/'baselines/PID', 'PID', None)]
+        requests += [(f'PI + SAC {steps//1000}k', output/f'sac_{steps}/PI_SAC',
+                      'PI_SAC', steps) for steps in SOURCES]
+    else:
+        pi, pid, sacs = directories
+        requests = [('PI', pi, 'PI', None), ('PID', pid, 'PID', None)]
+        requests += [(None, folder, 'PI_SAC', None) for folder in sacs]
+        if len({Path(folder).resolve() for _,folder,_,_ in requests}) != len(requests):
+            raise ValueError('Mỗi nhóm cần một thư mục evaluation riêng')
     groups = []
-    for label, rel, kind in requests:
-        folder = output/rel
+    for label, folder, kind, expected in requests:
+        folder = Path(folder).expanduser().resolve()
         if not (folder/'metadata.json').exists():
+            if directories is not None:
+                raise ValueError('Thiếu metadata evaluation: '+str(folder))
             continue
         group = metrics.load_group(folder, kind, [], 0.5)
         if kind == 'PI_SAC':
-            expected = int(rel.split('/')[0].split('_')[1])
-            if not group['checkpoint_proof']['verified'] or group['checkpoint_proof']['timesteps'] != expected:
+            proof = group['checkpoint_proof']
+            if not proof['verified'] or (expected is not None and proof['timesteps'] != expected):
                 raise ValueError('Checkpoint/config không xác minh được ở '+str(folder))
+            if label is None:
+                steps = proof['timesteps']
+                label = f'PI + SAC {steps//1000}k' if steps % 1000 == 0 else f'PI + SAC {steps} steps'
         group['display_label'] = label
         groups.append(group)
+    if len({g['display_label'] for g in groups}) != len(groups):
+        raise ValueError('Các SAC-dir phải tương ứng checkpoint có số step khác nhau')
     return groups
 
 
@@ -89,11 +105,12 @@ def summary_cells(groups, key, comparable=True):
     return ''.join(result)
 
 
-def write_report(output, episodes):
-    groups = read_groups(output)
+def write_report(output, episodes, directories=None):
+    groups = read_groups(output, directories)
     if not groups:
         raise ValueError('Chưa có metadata evaluation để tạo báo cáo')
-    complete = len(groups) == 5 and all(g['complete_count'] == episodes for g in groups)
+    expected_groups = 5 if directories is None else 2+len(directories[2])
+    complete = len(groups) == expected_groups and all(g['complete_count'] == episodes for g in groups)
     comparable = complete and len({signature(g) for g in groups}) == 1
     notices = [
         f'Mỗi nhóm dự kiến {episodes} lượt. '+('Đã đủ mọi nhóm.' if complete else 'BÁO CÁO CHƯA ĐỦ LƯỢT: xem trạng thái runner.'),
@@ -102,12 +119,12 @@ def write_report(output, episodes):
         'PI và PI nền SAC giữ Kp=.30, Ki=.10, Kd=0. PID dùng profile riêng, không tuning trong phép so sánh này.',
         'Metadata model cũ không có snapshot/hash gain bánh lúc train; PI nền .30/.10 là cấu hình gốc của repo được giữ lại. Xác minh checkpoint/config không thay thế bằng chứng gain lịch sử bị thiếu.',
         'SAC chỉ predict deterministic; không học thêm. Cùng map, spawn, goal, reference, Nav2 và giới hạn chấp hành.',
-        'Seed 1/2/3 là nhãn Gym reset; không chứng minh cùng nhiễu vật lý Gazebo hoặc AMCL.',
+        'Seed là nhãn Gym reset; không chứng minh cùng nhiễu vật lý Gazebo hoặc AMCL.',
         'Vận tốc thân từ encoder odometry là ước lượng; không chứng minh không trượt. Mô-men là lệnh sau limiter, không phải đo lực.',
         'RMSE/P95 trong episode dùng trọng số timestamp nguồn. Mean ± SD (SD mẫu), Median/P95 ở bảng là phân bố giữa các episode.',
         'Giữ mọi thất bại điều khiển. Startup/worker lỗi được công khai riêng, không cộng thành lượt điều khiển thất bại hoặc xóa log.',
         'Lượt thất bại dừng sớm vẫn được tính RMSE trên đoạn đã quan sát; không diễn giải RMSE đơn lẻ như tất cả lượt đều chạy đủ chiều dài đường. Xem tỷ lệ hoàn thành trước.',
-        'Chỉ 3–4 lượt/nhóm là khảo sát nhỏ, chưa đủ để kết luận độ tin cậy thống kê hoặc khả năng tổng quát.',
+        f'Chỉ {episodes} lượt/nhóm là khảo sát nhỏ, chưa đủ để kết luận độ tin cậy thống kê hoặc khả năng tổng quát.',
         'Không tính cửa sổ quanh gờ vì chưa có vị trí gờ đã xác minh trong map; không lấy tọa độ world gán trực tiếp cho AMCL.',
     ]
     if not comparable:
@@ -161,7 +178,13 @@ def write_report(output, episodes):
     page = HTML.replace('@@CARDS@@',''.join(cards)).replace('@@NOTICES@@',''.join('<li>'+html.escape(n)+'</li>' for n in notices))
     page=page.replace('@@TABLE@@',head+''.join(rows)).replace('@@EPISODES@@',''.join(table_episodes))
     page=page.replace('@@AUDIT@@',audit).replace('@@CHARTS@@',charts_json).replace('@@DATE@@',html.escape(payload['created_utc']))
-    (output/'report_PI_PID_SAC_50k_70k_100k.html').write_text(page,encoding='utf-8')
+    if directories is not None:
+        title = html.escape(' · '.join(g['display_label'] for g in groups))
+        page=page.replace('PI · PID · SAC 50k / 70k / 100k',title)
+        page=page.replace('PI · PID · PI + SAC 50k / 70k / 100k',title)
+        page=page.replace('Bảng so sánh 5 nhóm',f'Bảng so sánh {len(groups)} nhóm')
+    filename = 'report_PI_PID_SAC.html' if directories is not None else 'report_PI_PID_SAC_50k_70k_100k.html'
+    (output/filename).write_text(page,encoding='utf-8')
     return payload
 
 
@@ -175,6 +198,21 @@ function render(){const i=Number(document.getElementById('episode').value),p={tr
 
 def run(args):
     output = args.output_root.resolve()
+    pi, pid, sacs = (getattr(args,key,None) for key in ('pi_dir','pid_dir','sac_dirs'))
+    if any((pi,pid,sacs)):
+        if not args.report_only or not all((pi,pid,sacs)):
+            raise ValueError('--pi-dir, --pid-dir, --sac-dirs cần đi cùng --report-only')
+        # Chỉ đọc nguồn, luôn ghi thư mục mới; không ghi đè báo cáo lịch sử.
+        output.mkdir(parents=True, exist_ok=False)
+        directories = (pi,pid,sacs)
+        suite.save_json(output/'protocol.json',dict(episodes=args.episodes,
+            pi_dir=str(pi.resolve()),pid_dir=str(pid.resolve()),
+            sac_dirs=[str(p.resolve()) for p in sacs],report_only=True))
+        report = write_report(output,args.episodes,directories)
+        suite.save_json(output/'status.json',dict(state='COMPLETE' if report['complete'] else 'INCOMPLETE',
+            report=str(output/'report_PI_PID_SAC.html')))
+        print('Report:',output/'report_PI_PID_SAC.html',flush=True)
+        return report
     if args.report_only:
         return write_report(output, args.episodes)
     if active_jobs() or suite.active_gazebo():
@@ -242,13 +280,18 @@ def run(args):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-root',required=True,type=Path)
-    parser.add_argument('--episodes',type=int,choices=[3,4],default=3)
+    parser.add_argument('--episodes',type=int,default=3)
     parser.add_argument('--seed',type=int,default=1)
     parser.add_argument('--device',choices=['cpu','cuda','auto'],default='cuda')
     parser.add_argument('--resume',action='store_true')
     parser.add_argument('--report-only',action='store_true')
+    parser.add_argument('--pi-dir',type=Path,help='Nguồn PI có sẵn, chỉ dùng với --report-only')
+    parser.add_argument('--pid-dir',type=Path,help='Nguồn PID có sẵn, chỉ dùng với --report-only')
+    parser.add_argument('--sac-dirs',type=Path,nargs='+',help='Các nguồn SAC evaluation; nhãn lấy từ checkpoint đã xác minh')
     parser.add_argument('--dry-run',action='store_true')
     args=parser.parse_args()
+    if args.episodes < 1:
+        parser.error('--episodes phải > 0')
     signal.signal(signal.SIGTERM,lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     result=run(args)
     if result.get('state') in ('FAILED','INTERRUPTED','INCOMPLETE'):

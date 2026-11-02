@@ -185,7 +185,8 @@ def make_plan(args):
                ROOT/'rl_training/ros_env.py', ROOT/'rl_training/ablation_suite.py',
                ROOT/'benchmark_pi_pid_sac.py']
     sources += [ROOT/'rl_training/pose_measurements.py',
-                ROOT/'rl_training/localization_math.py']
+                ROOT/'rl_training/localization_math.py',ROOT/'rl_training/features.py',
+                ROOT/'rl_training/mission_measurement.py']
     sources += list((ROOT/'src/nino_description/urdf').rglob('*.xacro'))
     sources += [ROOT/p for p in ('src/nino_description/launch/sim.launch.py',
                                  'src/nino_description/scripts/gz_sim_clean',
@@ -318,6 +319,8 @@ def worker(spec_path):
                         experiment_purpose=spec['purpose'],
                         controller_mode=group['mode'], seed=spec['seed'], map=spec['map'],
                         deterministic=True, observations=OBSERVATIONS,
+                        reward_version=spec['config']['reward'].get('version','legacy_v1'),
+                        sensor_processing=spec['config'].get('sensor_processing'),
                         action_order=['left', 'right'], action_scale_nm=spec['config']['environment']['residual_limit'],
                         model=group['checkpoint']['path'] if model is not None else None,
                         checkpoint_evidence=group['checkpoint'], gains=group['gains'],
