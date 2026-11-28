@@ -50,13 +50,23 @@ class TimedSamples:
         self.queue.append((float(stamp), values.copy(), payload or {}))
         self.last_received = (float(stamp), values.copy())
 
+    def reset_boundary_sample(self, start):
+        """Find a source sample for the start of an episode without consuming it."""
+        seed = next((sample for sample in reversed(self.queue) if sample[0] <= start+1e-9), None)
+        if seed is None:
+            earliest = f'{self.queue[0][0]:.9f}s' if self.queue else 'none'
+            raise SensorWindowError(f'No sample at or before reset {start:.9f}s; earliest={earliest}')
+        age = start-seed[0]
+        if age > self.max_gap+1e-9:
+            raise SensorWindowError(f'Stale reset sample at {seed[0]:.9f}s for {start:.9f}s; '
+                                    f'age={age:.9f}s exceeds {self.max_gap}s')
+        return seed
+
     def reset(self, start):
         # Bỏ history/filter của startup; giữ duy nhất mẫu nguồn trái làm seed.
-        seed = None
-        while self.queue and self.queue[0][0] <= start+1e-9:
-            seed = self.queue.popleft()
-        if seed is None or start-seed[0] > self.max_gap+1e-9:
-            raise SensorWindowError('Missing fresh left boundary sample at episode reset')
+        seed = self.reset_boundary_sample(start)
+        while self.queue and self.queue[0][0] <= seed[0]:
+            self.queue.popleft()
         self.seed = (*seed, seed[1].copy())
         self.end = float(start)
         self.fault = None

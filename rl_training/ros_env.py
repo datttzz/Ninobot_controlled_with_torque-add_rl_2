@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
 import gymnasium as gym
@@ -208,11 +208,20 @@ class Bridge(Node):
             if self.state.get('state') == 'FOLLOWING':
                 self.mission_max_cross_track = max(self.mission_max_cross_track or 0.,abs(error))
 
-    def reset_reward_samples(self, start):
-        self.collect_reward_pose()
+    def prepare_reward_reset(self, start, *, commit):
+        # The steady-time TF timer and IMU subscription fill these buffers.
+        # Validate both before consuming either so a failed probe can retry.
+        if hasattr(self, 'collect_reward_pose'):
+            self.collect_reward_pose()
         with self.data_lock:
-            self.reward_imu.reset(start)
-            self.reward_pose.reset(start)
+            for source, samples in [('IMU', self.reward_imu), ('AMCL TF', self.reward_pose)]:
+                try:
+                    samples.reset_boundary_sample(start)
+                except SensorWindowError as exc:
+                    raise SensorWindowError(f'{source}: {exc}') from exc
+            if commit:
+                self.reward_imu.reset(start)
+                self.reward_pose.reset(start)
 
     def reward_samples_ready(self, end):
         self.collect_reward_pose()
@@ -330,15 +339,26 @@ class NinoResidualEnv(gym.Env):
         self.sync_lease = None
         self.sync_physical = None
         self.sync_sequence = 0
+        self.sync_heartbeat_thread = None
+        self.sync_heartbeat_error = None
+        self.sync_last_heartbeat_wall = None
 
     def _sync_heartbeat(self):
         """Lease không chạy vật lý; chỉ keepalive action trong cửa sổ đang step."""
         with self.sync_command_lock:
             if self.sync_lease is not None:
                 self.bridge.lease_pub.publish(String(data=json.dumps(self.sync_lease)))
+                self.sync_last_heartbeat_wall = monotonic()
             if self.sync_physical is not None:
                 values = self.sync_physical if self.bridge.state.get('state') == 'FOLLOWING' else (0., 0.)
                 self.bridge.command(values)
+
+    def _run_sync_heartbeat(self):
+        try:
+            while not self.sync_heartbeat_stop.wait(.02):
+                self._sync_heartbeat()
+        except Exception as exc:
+            self.sync_heartbeat_error = exc
 
     def _sync_world_control(self, **fields):
         from ros_gz_interfaces.srv import ControlWorld
@@ -392,7 +412,8 @@ class NinoResidualEnv(gym.Env):
         from gz.msgs10.world_stats_pb2 import WorldStatistics
         from ros_gz_interfaces.srv import ControlWorld
         os.environ.setdefault('GZ_IP', '127.0.0.1')
-        sdf = Path(get_package_share_directory('nino_description'))/'worlds/long_hall.sdf'
+        sdf = (Path(get_package_share_directory('nino_description'))/'worlds'
+               /self.cfg.get('world', 'long_hall.sdf'))
         physics_dt = float(ElementTree.parse(sdf).findtext('world/physics/max_step_size'))
         self.sync_iterations = round(self.cfg['step_seconds']/physics_dt)
         if self.sync_iterations < 1 or abs(self.sync_iterations*physics_dt-self.cfg['step_seconds']) > 1e-9:
@@ -419,8 +440,11 @@ class NinoResidualEnv(gym.Env):
             '--ros-args', '-r', '__node:=rl_world_control_bridge'])
         self.sync_control = self.bridge.create_client(ControlWorld, '/world/long_hall/control')
         self._service_ready(self.sync_control)
-        self.sync_timer = self.bridge.create_timer(.02, self._sync_heartbeat,
-            clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.sync_heartbeat_error = self.sync_last_heartbeat_wall = None
+        self.sync_heartbeat_stop = Event()
+        self.sync_heartbeat_thread = Thread(target=self._run_sync_heartbeat,
+                                            name='nino-simulation-heartbeat', daemon=True)
+        self.sync_heartbeat_thread.start()
         self._wait(lambda: self._sync_physics_snapshot() is not None, timeout=3.)
         # Gazebo Sim 8 giới hạn world/stats ở 10 Hz, còn /stats không throttle.
         # Giữ nguyên nội dung proof paused/iterations/clock, chỉ giảm độ trễ nhận.
@@ -441,6 +465,46 @@ class NinoResidualEnv(gym.Env):
         self._sync_world_control(pause=True)
         self._sync_pause_barrier()
         self.bridge.control_timing_enabled = True
+
+    def _wait_reward_reset(self, boundary=None, *, commit):
+        start = None
+        last_error = None
+
+        def ready():
+            nonlocal start, last_error
+            if self.result_future.done():
+                raise InfrastructureFault('Navigation ended before the reward start boundary was ready')
+            start = (self.bridge.get_clock().now().nanoseconds*1e-9
+                     if boundary is None else boundary)
+            try:
+                self.bridge.prepare_reward_reset(start, commit=commit)
+            except SensorWindowError as exc:
+                last_error = exc
+                return False
+            return True
+
+        try:
+            self._wait(ready, timeout=self.cfg['sensor_timeout'])
+        except RosWaitTimeout as exc:
+            raise SensorWindowError(f'{last_error}; {exc}') from exc
+        return start
+
+    def _start_synchronous_episode(self, use_reward_samples):
+        if use_reward_samples:
+            self._wait_reward_reset(commit=False)
+        self._sync_start()
+        start = self.sync_boundary['sim_s']
+        if use_reward_samples:
+            try:
+                self._wait_reward_reset(start, commit=True)
+            except SensorWindowError as exc:
+                # A pause can land between source samples. Let sensors produce
+                # new data for one bounded interval before the first SAC step.
+                print(f'Reward reset at pause needs another sensor interval: {exc}', flush=True)
+                self._sync_set_phase('stepping', start)
+                start = self._sync_advance()['sim_s']
+                self._wait_reward_reset(start, commit=True)
+        return start
 
     def _sync_prepare_action(self, physical):
         if getattr(self,'sync_stats_topic',None) == '/stats' and not self._sync_root_stats_owned():
@@ -507,8 +571,9 @@ class NinoResidualEnv(gym.Env):
                 requested_residual=np.asarray(physical,dtype=float).tolist(),
                 controller_residual_limit=limit,
                 expected_receipt=np.clip(np.asarray(physical,dtype=float),-limit,limit).tolist(),
-                episode_state=state,physics=self._sync_physics_snapshot())
-            for key in ('residual_receipt','control_status'):
+                episode_state=state,physics=self._sync_physics_snapshot(),
+                last_heartbeat_publish_wall_s=getattr(self,'sync_last_heartbeat_wall',None))
+            for key in ('residual_receipt','control_status','simulation_lease_ack'):
                 message = data.get(key)
                 try:evidence[key]=json.loads(message.data) if message is not None else None
                 except (ValueError,AttributeError):evidence[key]=repr(message)
@@ -546,6 +611,8 @@ class NinoResidualEnv(gym.Env):
                 raise RuntimeError(f'Simulation/navigation process exited; see {self.session_dir}')
             if getattr(self, 'executor_error', None) is not None:
                 raise InfrastructureFault(f'ROS callback failed: {self.executor_error}')
+            if getattr(self, 'sync_heartbeat_error', None) is not None:
+                raise InfrastructureFault(f'Simulation heartbeat publisher failed: {self.sync_heartbeat_error}')
             if residual is not None:
                 values = residual if self.bridge.state.get('state') == 'FOLLOWING' else (0.0, 0.0)
                 self.bridge.command(values)
@@ -640,6 +707,28 @@ class NinoResidualEnv(gym.Env):
         return retry_startup(self._reset_once, self.cfg.get('startup_attempts', 3),
                              self._report_startup_retry)
 
+    def _pre_goal_tf_fresh(self):
+        try:
+            transform = self.bridge.tf.lookup_transform('map', 'base_footprint', Time())
+        except TransformException:
+            return False
+        now_s = self.bridge.get_clock().now().nanoseconds*1e-9
+        stamp_s = Time.from_msg(transform.header.stamp).nanoseconds*1e-9
+        age = now_s-stamp_s
+        processing = getattr(self, 'sensor_processing', None)
+        if processing is not None:
+            if not -1e-9 <= age <= float(processing['pose_max_gap_s'])+1e-9:
+                return False
+            reward_imu = getattr(self.bridge, 'reward_imu', None)
+            if reward_imu is not None:
+                try:
+                    with self.bridge.data_lock:
+                        reward_imu.reset_boundary_sample(now_s)
+                except SensorWindowError:
+                    return False
+            return True
+        return -0.1 <= age <= self.cfg['sensor_timeout']
+
     def _before_goal(self):
         """Optional demo gate; training submits the goal immediately."""
         pass
@@ -676,6 +765,8 @@ class NinoResidualEnv(gym.Env):
             simulation = ['ros2', 'launch', 'nino_description', 'sim.launch.py',
                         'headless:='+str(self.cfg['headless']).lower(),
                         'enable_residual:='+str(self.residual_enabled).lower()]
+            if self.cfg.get('world'):
+                simulation.append('world:='+self.cfg['world'])
             if self.cfg.get('effort_drive_config'):
                 simulation.append('effort_drive_config:='+self.cfg['effort_drive_config'])
             self._start('simulation', simulation)
@@ -752,6 +843,11 @@ class NinoResidualEnv(gym.Env):
                                        f'see {self.session_dir}/navigation.log')
                 start = monotonic()
                 self._wait(lambda: monotonic()-start > 0.1)
+            # Confirm AMCL map->base_footprint TF (and IMU) are fresh before
+            # submitting the goal; if AMCL stalled during bringup, timing out
+            # here raises StartupFault so retry_startup can recover cleanly.
+            startup_stage = 'fresh AMCL map->base_footprint transform'
+            self._wait(self._pre_goal_tf_fresh, timeout=self.cfg['startup_progress_timeout'])
             self._before_goal()
             goal = NavigateToPose.Goal()
             goal.pose.header.frame_id = 'map'
@@ -774,12 +870,14 @@ class NinoResidualEnv(gym.Env):
                        ('imu', 'odom', 'joints', 'cmd', 'base', 'residual', 'total')))
             self.last_action = np.zeros(2, dtype=np.float32)
             observation, info = self._fresh_observation()
+            use_reward_samples = getattr(self, 'sensor_processing', None) is not None
             if self.cfg.get('synchronous_steps'):
-                self._sync_start()
+                self.start_sim = self._start_synchronous_episode(use_reward_samples)
                 observation, info = self._fresh_observation()
-            self.start_sim = self.bridge.get_clock().now().nanoseconds*1e-9
-            if getattr(self, 'sensor_processing', None) is not None:
-                self.bridge.reset_reward_samples(self.start_sim)
+            elif use_reward_samples:
+                self.start_sim = self._wait_reward_reset(commit=True)
+            else:
+                self.start_sim = self.bridge.get_clock().now().nanoseconds*1e-9
             self._reset_transition_timing(self.start_sim, monotonic())
             self.previous_progress = info['progress']
             self.finished = False
@@ -1147,6 +1245,9 @@ class NinoResidualEnv(gym.Env):
             try:
                 try:
                     if self.bridge is not None:
+                        with self.sync_command_lock:
+                            self.sync_physical = None
+                        self.bridge.command((0., 0.))
                         self._sync_set_phase('stepping', self.bridge.get_clock().now().nanoseconds*1e-9)
                 finally:
                     self._sync_world_control(pause=False)
@@ -1159,6 +1260,8 @@ class NinoResidualEnv(gym.Env):
                 except OSError:
                     pass  # Lỗi ghi log cũng không được ngăn teardown.
             finally:
+                if getattr(self, 'sync_heartbeat_thread', None) is not None:
+                    self.sync_heartbeat_stop.set()
                 with self.sync_command_lock:
                     self.sync_physical = self.sync_lease = None
                 self.sync_transport.unsubscribe('/world/long_hall/stats')
@@ -1189,6 +1292,12 @@ class NinoResidualEnv(gym.Env):
             self.records.close()
             self.records = None
         if self.bridge:
+            if getattr(self, 'sync_heartbeat_thread', None) is not None:
+                self.sync_heartbeat_thread.join(timeout=2.0)
+                if self.sync_heartbeat_thread.is_alive():
+                    raise RuntimeError('Simulation heartbeat thread did not stop')
+                self.sync_heartbeat_thread = None
+                self.sync_heartbeat_error = None
             self.executor.shutdown(timeout_sec=2.0)
             if self.executor_thread is not None:
                 self.executor_thread.join(timeout=2.0)

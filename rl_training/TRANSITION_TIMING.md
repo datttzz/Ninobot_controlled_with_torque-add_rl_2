@@ -36,15 +36,16 @@ không trộn replay của hai cơ chế transition. Resume vẫn kiểm tra con
   sách; không chạy physics bằng ACK cũ. Keepalive 20 ms vẫn hoạt động trong
   step, bỏ vòng gửi lặp mỗi 2 ms khi đợi ACK để giảm hàng đợi DDS.
   Timeout vẫn dừng dưới dạng lỗi hạ tầng; `residual_ack_timeout.json` ghi thêm
-  deadline, ngân sách, ngưỡng freshness và lease. Không nới watchdog,
-  không đổi reward, action, physics dt hay cập nhật SAC.
+  deadline, ngân sách, ngưỡng freshness, lease, ACK gần nhất và mốc gửi
+  heartbeat. Watchdog của lệnh residual vẫn là 0,2 giây wall time.
 - EpisodeManager mặc định không đổi. Chỉ khi launch bật
   `synchronous_simulation:=true` và `use_sim_time=true`, một lease có
   sequence/episode/clock + heartbeat 20 ms xác nhận pause có chủ đích.
-  Các timeout wall cũ được tính trên wall time trừ khoảng pause hợp lệ;
-  không tạo odometry mới, không sửa timestamp mẫu. Khi đang chạy, mất odometry
-  vẫn dùng ngưỡng 0,5 s cũ. Lease mất heartbeat quá 0,2 s hoặc clock chạy trong
-  pha paused là lỗi hạ tầng, phải dừng; không coi clock treo là pause hợp lệ.
+  Luồng gửi độc lập với callback cảm biến. Bên nhận ghi thời điểm đến trên
+  luồng đọc odom/heartbeat rồi xác nhận lease trên executor chính.
+  Khi train đồng bộ đã xác nhận lease, ngưỡng tuổi odom là 0,5 giây mô phỏng
+  và có giới hạn 3 giây wall time đang chạy. Nếu heartbeat mất quá 0,75 giây
+  wall time hoặc đồng hồ mô phỏng chạy khi còn lease paused, phiên phải dừng.
 - `close()`/lỗi/reset unpause trước cancel, sau đó dừng đúng các child do env
   sở hữu. ResourceGuard hiện có cũng hoạt động trong chế độ đồng bộ.
 - Bridge world-control riêng dùng ROS async. Python transport chỉ đọc stats;

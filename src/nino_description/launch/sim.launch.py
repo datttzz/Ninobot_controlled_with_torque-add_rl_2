@@ -16,6 +16,7 @@ from launch.event_handlers import OnProcessExit
 from launch.substitutions import (
     Command,
     EnvironmentVariable,
+    EqualsSubstitution,
     IfElseSubstitution,
     LaunchConfiguration,
     PathJoinSubstitution,
@@ -84,6 +85,17 @@ def generate_launch_description():
             "-v",
             LaunchConfiguration("verbosity"),
             world,
+            # This closed hall needs an interior, above-floor camera. An
+            # exterior default view makes users zoom through walls/floor.
+            IfElseSubstitution(
+                EqualsSubstitution(LaunchConfiguration("world"), "long_hall_ramp_7cm.sdf"),
+                if_value=["--gui-config=", PathJoinSubstitution([package_share, "config", "hall_ramp.gui.config"])],
+                else_value=IfElseSubstitution(
+                    EqualsSubstitution(LaunchConfiguration("world"), "long_hall_pothole_2cm.sdf"),
+                    if_value=["--gui-config=", PathJoinSubstitution([package_share, "config", "hall_ramp.gui.config"])],
+                    else_value="",
+                ),
+            ),
             "--force-version",
             "8",
         ],

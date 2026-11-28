@@ -95,6 +95,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=['train', 'smoke', 'baseline', 'evaluate'], default='baseline')
     parser.add_argument('--map', required=True)
+    parser.add_argument('--world', choices=['long_hall.sdf', 'long_hall_ramp_7cm.sdf', 'long_hall_pothole_2cm.sdf'],
+                        help='Gazebo world (internal name long_hall); overrides environment.world')
     parser.add_argument('--config', default=str(root/'config/sac.yaml'))
     parser.add_argument('--steps', type=int, default=10000)
     parser.add_argument('--episodes', type=int, default=1)
@@ -105,7 +107,9 @@ def main():
     parser.add_argument('--checkpoint-every', type=int, default=100000)
     parser.add_argument('--goal-x', type=float)
     parser.add_argument('--max-episode-seconds', type=float)
-    parser.add_argument('--gui', action='store_true')
+    display = parser.add_mutually_exclusive_group()
+    display.add_argument('--gui', action='store_true', help='Open the Gazebo graphical client')
+    display.add_argument('--headless', action='store_true', help='Run Gazebo without the graphical client')
     parser.add_argument('--device', choices=['cuda', 'cpu', 'auto'], default='cuda',
                         help='Training/inference device; cuda fails clearly if unusable')
     args = parser.parse_args()
@@ -124,12 +128,14 @@ def main():
             parser.error(f'File not found: {value}')
     device, device_info = resolve_device('cpu' if args.mode == 'baseline' else args.device)
     config = yaml.safe_load(Path(args.config).read_text())
+    if args.world is not None:
+        config['environment']['world'] = args.world
     if args.goal_x is not None:
         config['environment']['goal_x'] = args.goal_x
     if args.max_episode_seconds is not None:
         config['environment']['max_episode_seconds'] = args.max_episode_seconds
-    if args.gui:
-        config['environment']['headless'] = False
+    if args.gui or args.headless:
+        config['environment']['headless'] = args.headless
     if args.mode == 'smoke':
         # Exercise actual replay/gradient updates quickly, without claiming learning.
         config['sac'].update(learning_starts=8, batch_size=8, buffer_size=1000, net_arch=[32, 32])
@@ -140,6 +146,7 @@ def main():
     run.mkdir(parents=True)
     (run/'config.yaml').write_text(yaml.safe_dump(config, sort_keys=False))
     metadata = dict(mode=args.mode, seed=args.seed, map=str(Path(args.map).resolve()),
+                    world=config['environment'].get('world', 'long_hall.sdf'),
                     observations=OBSERVATIONS, action_order=['left', 'right'],
                     action_scale_nm=config['environment']['residual_limit'],
                     model=str(Path(args.model).resolve()) if args.model else None,
@@ -171,6 +178,9 @@ def main():
                 if source.name == 'checkpoints':
                     source = source.parent
                 saved_config = yaml.safe_load((source/'config.yaml').read_text())
+                if args.gui or args.headless:
+                    # An explicit display override changes only the Gazebo client.
+                    saved_config['environment']['headless'] = args.headless
                 if saved_config != config:
                     raise ValueError('Resume config differs from saved config; use the original --config')
                 if (source/'checkpoint.json').exists():

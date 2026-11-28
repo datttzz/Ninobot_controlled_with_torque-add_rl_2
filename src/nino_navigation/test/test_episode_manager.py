@@ -7,6 +7,7 @@ from pathlib import Path as FilePath
 import sys
 from time import monotonic
 from threading import Event, Thread
+from types import SimpleNamespace
 import time
 
 import pytest
@@ -21,11 +22,12 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.serialization import serialize_message
 from rclpy.task import Future
+from rclpy.time import Time
 from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
 
 sys.path.insert(0, str(FilePath(__file__).resolve().parents[1] / 'scripts'))
-from episode_manager import EpisodeManager
+from episode_manager import EpisodeManager, SimulationLease
 
 
 class Servers(Node):
@@ -353,6 +355,27 @@ def test_real_odom_loss_still_aborts_and_commands_zero(rig):
     assert 'Odometry delivery timeout' in result.result.error_msg
     assert rig.servers.plans == 1
     assert all(v == 0 for v in rig.servers.velocities[-5:])
+
+
+@pytest.mark.parametrize(('sim_now', 'wall_now', 'expected'), [
+    (14.481, 10.624, None),  # 624 ms wall stall; source data is only 10 ms old.
+    (15.000, 10.624, 'simulation source age'),
+    (14.481, 13.010, 'synchronous active wall age'),
+])
+def test_synchronous_odom_checks_source_age_and_bounded_wall_stall(sim_now, wall_now, expected):
+    odom = Odometry()
+    odom.header.stamp = Time(seconds=14.471).to_msg()
+    lease = SimulationLease()
+    assert lease.update(dict(sequence=1, phase='paused', sim_s=14.481), 10., 14.481)
+    assert lease.update(dict(sequence=2, phase='stepping', sim_s=14.481), 10.005, 14.481)
+    manager = SimpleNamespace(odom=odom, odom_received=10., cfg={'pose_timeout': 0.5},
+                              simulation_lease=lease, synchronous_odom_wall_timeout=3.,
+                              get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=sim_now)))
+    reason = EpisodeManager.odometry_timeout_reason(manager, lease.active_time(wall_now))
+    if expected is None:
+        assert reason is None
+    else:
+        assert expected in reason
 
 
 def test_busy_main_executor_does_not_fake_odom_loss(rig):

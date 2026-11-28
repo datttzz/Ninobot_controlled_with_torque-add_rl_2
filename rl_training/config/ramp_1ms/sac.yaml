@@ -1,0 +1,49 @@
+# Based on rl_training/config/sac.yaml. Ramp training at 1 m/s.
+environment:
+  world: long_hall_ramp_7cm.sdf
+  nav2_params_file: rl_training/config/ramp_1ms/nav2.yaml
+  effort_drive_config: rl_training/config/ramp_1ms/effort_drive.yaml
+  goal_x: 11.0
+  goal_y: 0.0
+  max_path_deviation: 0.2
+  residual_limit: 0.3
+  step_seconds: 0.1
+  max_episode_seconds: 90.0
+  sensor_timeout: 0.75
+  startup_timeout: 60.0
+  startup_progress_timeout: 15.0
+  startup_attempts: 3
+  headless: true
+  synchronous_steps: true
+  reference_path_file: rl_training/config/reference_hall01.json
+reward:
+  version: integrated_tracking_vibration_v2
+  progress: 20.0
+  tracking: 1.0
+  vibration: 1.0
+  cross_track_ref_m: 0.05
+  heading_ref_rad: 0.25
+  ay_ref_m_s2: 1.41715590352671
+  az_ref_m_s2: 1.94973166346566
+  effort: 0.01
+  smoothness: 0.01
+  time: 0.05
+  success: 30.0
+  failure: -30.0
+sac:
+  learning_rate: 0.0003
+  buffer_size: 100000
+  learning_starts: 1000
+  batch_size: 256
+  gamma: 0.99
+  tau: 0.005
+  train_freq: 1
+  gradient_steps: 1
+  net_arch:
+  - 128
+  - 128
+sensor_processing:
+  cutoff_hz: 5.0
+  imu_max_gap_s: 0.03
+  pose_max_gap_s: 0.06
+  imu_period_s: 0.02

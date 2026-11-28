@@ -3,7 +3,7 @@
 
 State/action callbacks run on a single-threaded executor. The execute coroutine yields
 on an rclpy Future so monitoring/cancel callbacks continue without blocking.
-An independent odometry reader timestamps delivery without changing task state.
+An independent reader timestamps odometry and lease delivery without changing task state.
 Wall time supervises action waits and sensor delivery, even if /clock freezes.
 """
 
@@ -46,7 +46,7 @@ class SimulationLease:
     Chỉ bật cho simulation có handshake. Heartbeat vẫn dùng monotonic thật:
     không biến clock bị treo hoặc process RL chết thành pause hợp lệ.
     """
-    timeout = 0.2
+    timeout = 0.75
 
     def __init__(self):
         self.intervals = []
@@ -57,9 +57,12 @@ class SimulationLease:
         self.phase = None
         self.revoked = False
 
-    def update(self, message, wall, sim):
+    def update(self, message, wall, sim, *, received_at=None):
         if self.revoked:
             raise ValueError('Simulation lease revoked after infrastructure fault')
+        received_at = wall if received_at is None else received_at
+        if wall-received_at > self.timeout:
+            return False  # A message queued in the main executor cannot renew the lease.
         seq, phase, anchor = message['sequence'], message['phase'], message['sim_s']
         if (not isinstance(seq, int) or isinstance(seq, bool) or seq < self.sequence
                 or phase not in ('paused', 'stepping') or not isfinite(anchor)):
@@ -79,7 +82,7 @@ class SimulationLease:
         elif self.pause_begin is not None:
             self.intervals.append((self.pause_begin, wall))
             self.pause_begin = self.anchor = None
-        self.sequence, self.received, self.phase = seq, wall, phase
+        self.sequence, self.received, self.phase = seq, received_at, phase
         return True
 
     def active_time(self, wall):
@@ -91,7 +94,8 @@ class SimulationLease:
     def check(self, wall, sim):
         if self.pause_begin is not None:
             if self.received is None or wall-self.received > self.timeout:
-                raise ValueError('Paused simulation lease heartbeat expired')
+                age = 'unknown' if self.received is None else f'{wall-self.received:.3f}s'
+                raise ValueError(f'Paused simulation lease heartbeat expired: age={age}, limit={self.timeout}s')
             if abs(sim-self.anchor) > 1e-6:
                 raise ValueError('Simulation advanced without stepping handshake')
 
@@ -107,6 +111,9 @@ class PoseUnavailableError(ValueError):
 
 
 class EpisodeManager(Node):
+    # Bound a stalled synchronous advance even if ROS simulation time freezes.
+    synchronous_odom_wall_timeout = 3.0
+
     def __init__(self):
         super().__init__('episode_manager')
         defaults = dict(max_path_deviation=0.20, monitor_rate=20.0, pose_timeout=0.5,
@@ -146,7 +153,6 @@ class EpisodeManager(Node):
                 raise ValueError('Synchronous lease requires use_sim_time=true')
             self.simulation_lease = SimulationLease()
             self.simulation_ack = self.create_publisher(String, '/episode/simulation_lease_ack', 1)
-            self.create_subscription(String, '/episode/simulation_lease', self.on_simulation_lease, 1)
         self.group = ReentrantCallbackGroup()
         self.odom_warmup = OdomWarmup(self.cfg['odom_warmup_duration'], self.cfg['pose_timeout']/2)
         self.failure_code = 1
@@ -187,12 +193,17 @@ class EpisodeManager(Node):
         self._odom_lock = Lock()
         self._latest_odom = None
         self._consumed_odom = None
-        # A slow planning callback must not prevent timestamping odometry
-        # delivery. The reader ONLY caches messages; state changes and stop
-        # commands remain on this node's single-threaded executor.
+        self._lease_lock = Lock()
+        self._latest_lease = self._consumed_lease = None
+        # The reader only caches messages. Lease validation, ACKs, and state
+        # changes still run on the main executor.
         self._odom_reader = Node(self.get_name()+'_odom_reader', context=self.context,
                                  use_global_arguments=False)
         self._odom_reader.create_subscription(Odometry, '/odom', self._cache_odometry, 1)
+        if self.simulation_lease is not None:
+            self._lease_ready = self.create_guard_condition(self._sync_simulation_lease)
+            self._odom_reader.create_subscription(String, '/episode/simulation_lease',
+                                                  self._cache_simulation_lease, 1)
         self._odom_executor = SingleThreadedExecutor(context=self.context)
         self._odom_executor.add_node(self._odom_reader)
         self._odom_thread = Thread(target=self._spin_odometry, daemon=True)
@@ -219,15 +230,27 @@ class EpisodeManager(Node):
         lease = getattr(self, 'simulation_lease', None)
         return lease.active_time(wall) if lease is not None else wall
 
-    def on_simulation_lease(self, message):
+    def _cache_simulation_lease(self, message):
+        with self._lease_lock:
+            self._latest_lease = (message, monotonic())
+        self._lease_ready.trigger()
+
+    def _sync_simulation_lease(self):
+        with self._lease_lock:
+            latest = self._latest_lease
+        if latest is None or latest is self._consumed_lease or self.simulation_lease.revoked:
+            return
+        self._consumed_lease = latest
+        message, received_at = latest
         try:
             raw = json.loads(message.data)
             if raw['episode_id'] != self.episode_id:
                 raise ValueError('Simulation lease belongs to another episode')
-            if self.count_publishers('/episode/simulation_lease') != 1:
+            if self._odom_reader.count_publishers('/episode/simulation_lease') != 1:
                 raise ValueError('Simulation lease must have one owner')
             self._sync_odometry()
-            if self.simulation_lease.update(raw, monotonic(), self.get_clock().now().nanoseconds*1e-9):
+            if self.simulation_lease.update(raw, monotonic(), self.get_clock().now().nanoseconds*1e-9,
+                                            received_at=received_at):
                 self.simulation_ack.publish(String(data=json.dumps(raw)))
         except (KeyError, TypeError, ValueError) as exc:
             self.simulation_lease.revoke(monotonic())
@@ -262,9 +285,30 @@ class EpisodeManager(Node):
         if self.odom_warmup.observe(now, stamp):
             self.odom, self.odom_received = message, now
 
+    def odometry_timeout_reason(self, now):
+        if self.odom is None:
+            return 'Odometry delivery timeout: no valid sample'
+        limit = self.cfg['pose_timeout']
+        delivery_age = now-self.odom_received
+        lease = self.simulation_lease
+        if lease is None or lease.phase is None or lease.revoked:
+            if delivery_age > limit:
+                return f'Odometry delivery timeout: active wall age={delivery_age:.3f}s > {limit}s'
+            return None
+
+        # /odom is produced by physics time. A slow, bounded Gazebo step
+        # can take longer in wall time than the simulated odometry limit.
+        stamp = Time.from_msg(self.odom.header.stamp).nanoseconds
+        source_age = (self.get_clock().now().nanoseconds-stamp)*1e-9
+        if source_age > limit or source_age < -0.1:
+            return f'Odometry delivery timeout: invalid simulation source age={source_age:.3f}s'
+        if delivery_age > self.synchronous_odom_wall_timeout:
+            return f'Odometry delivery timeout: synchronous active wall age={delivery_age:.3f}s'
+        return None
+
     def stopped(self):
         self._sync_odometry()
-        if self.odom is None or self.active_time()-self.odom_received > self.cfg['pose_timeout']:
+        if self.odometry_timeout_reason(self.active_time()) is not None:
             return False
         v = self.odom.twist.twist
         return (hypot(v.linear.x, v.linear.y) <= self.cfg['stop_linear_tolerance']
@@ -482,6 +526,7 @@ class EpisodeManager(Node):
         self._sync_odometry()
         output = Twist()
         if self.simulation_lease is not None:
+            self._sync_simulation_lease()
             try:
                 self.simulation_lease.check(monotonic(), self.get_clock().now().nanoseconds*1e-9)
             except ValueError as exc:
@@ -495,8 +540,8 @@ class EpisodeManager(Node):
                 self.stop('FAILED', 'Episode timeout')
             elif self.state == 'PLANNING' and now-self.started > self.cfg['planning_timeout']:
                 self.stop('FAILED', 'Planning timeout; no retry')
-            elif now-self.odom_received > self.cfg['pose_timeout']:
-                self.stop('FAILED', 'Odometry delivery timeout', INFRASTRUCTURE_ERROR)
+            elif odom_error := self.odometry_timeout_reason(now):
+                self.stop('FAILED', odom_error, INFRASTRUCTURE_ERROR)
         if self.state == 'FOLLOWING':
             try:
                 transform = self.check_deviation()

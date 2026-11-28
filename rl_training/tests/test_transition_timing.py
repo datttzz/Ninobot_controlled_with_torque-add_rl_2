@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from threading import Lock
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -12,7 +13,7 @@ import pytest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import ros_env
-from features import calculate_reward
+from features import calculate_reward, SensorWindowError, TimedSamples
 from train import SACTimingCallback
 from summarize_transition_timing import analyze, distribution
 from ros_env import TRANSITION_TIMING_FIELDS as NUMERIC_FIELDS
@@ -136,13 +137,16 @@ def test_clock_rewind_keeps_signed_values_and_old_reward_dt(monkeypatch,rewind):
     env._cleanup.assert_not_called()
 
 
-def test_successful_reset_after_startup_retry_discards_previous_episode_timing(monkeypatch,tmp_path):
+@pytest.mark.parametrize('world', [None, 'long_hall_ramp_7cm.sdf'])
+def test_successful_reset_after_startup_retry_discards_previous_episode_timing(monkeypatch,tmp_path,world):
     from startup import retry_startup
     clock=Clock();clock.sim=1000.;clock.wall=900000.
     monkeypatch.setattr(ros_env,'monotonic',lambda:clock.wall)
     env=object.__new__(ros_env.NinoResidualEnv)
     env.closed=False;env.episode_index=7;env.run_dir=tmp_path;env.context=None
     env.cfg=dict(headless=True,max_path_deviation=.2,startup_timeout=60.,startup_progress_timeout=15.,goal_x=11.,goal_y=0.,residual_limit=.3)
+    if world is not None:
+        env.cfg['world']=world
     env.residual_enabled=True;env.map_path=Path('/test/map.yaml')
     env._reset_transition_timing(-500.,-800.);env._timing_episode_step=99
     env._cleanup=Mock();env._renew_ros_context=Mock();env._start=Mock()
@@ -175,8 +179,55 @@ def test_successful_reset_after_startup_retry_discards_previous_episode_timing(m
         assert env.start_sim==env._transition_start_sim
         assert env.start_sim==pytest.approx(1000.)
         assert env._previous_step_return_wall==900000. and env._timing_episode_step==0
+        launches=[call.args[1] for call in env._start.call_args_list if call.args[0]=='simulation']
+        assert len(launches)==2
+        for command in launches:
+            assert [arg for arg in command if arg.startswith('world:=')]==(
+                [] if world is None else ['world:='+world])
     finally:
         if getattr(env,'records',None):env.records.close()
+
+
+def test_reward_reset_rejects_stale_or_future_pose_without_consuming_imu():
+    bridge = NS(data_lock=Lock(), reward_imu=TimedSamples(.03), reward_pose=TimedSamples(.06))
+    bridge.reward_imu.append(.99, [1.])
+    bridge.reward_pose.append(.90, [2.])
+    with pytest.raises(SensorWindowError, match='AMCL TF: Stale reset sample'):
+        ros_env.Bridge.prepare_reward_reset(bridge, 1., commit=True)
+    assert bridge.reward_imu.seed is None
+    assert bridge.reward_imu.queue[0][0] == .99
+    assert bridge.reward_pose.queue[0][0] == .90
+
+    bridge.reward_pose = TimedSamples(.06)
+    bridge.reward_pose.append(1.01, [3.])
+    with pytest.raises(SensorWindowError, match='AMCL TF: No sample at or before reset'):
+        ros_env.Bridge.prepare_reward_reset(bridge, 1., commit=False)
+    bridge.reward_imu.append(1.01, [4.])
+    ros_env.Bridge.prepare_reward_reset(bridge, 1.02, commit=True)
+    assert bridge.reward_imu.seed[0] == bridge.reward_pose.seed[0] == 1.01
+    assert bridge.reward_imu.end == bridge.reward_pose.end == 1.02
+
+
+def test_reward_reset_can_use_new_paused_boundary_after_one_sensor_interval():
+    env = object.__new__(ros_env.NinoResidualEnv)
+    env._wait_reward_reset = Mock(side_effect=[1., SensorWindowError('stale TF'), 1.1])
+    env.sync_boundary = {'sim_s': 1.}
+    sequence = Mock()
+    env._sync_start = sequence.pause
+    env._sync_set_phase = sequence.set_phase
+    env._sync_advance = sequence.advance
+    env._sync_advance.return_value = {'sim_s': 1.1}
+    sequence.attach_mock(env._wait_reward_reset, 'wait_reward_reset')
+    assert env._start_synchronous_episode(use_reward_samples=True) == 1.1
+    from unittest.mock import call
+    assert sequence.mock_calls == [
+        call.wait_reward_reset(commit=False),
+        call.pause(),
+        call.wait_reward_reset(1., commit=True),
+        call.set_phase('stepping', 1.),
+        call.advance(),
+        call.wait_reward_reset(1.1, commit=True),
+    ]
 
 
 def test_callback_observes_counter_without_training_and_uses_info_not_reset_env(tmp_path):
@@ -273,7 +324,7 @@ def test_lease_does_not_hide_frozen_clock_owner_loss_or_unexpected_motion():
     assert lease.pause_begin is None
     assert lease.update(p,10.,100.)
     with pytest.raises(ValueError,match='heartbeat expired'):
-        lease.check(10.21,100.)
+        lease.check(10.+lease.timeout+.01,100.)
     with pytest.raises(ValueError,match='advanced'):
         lease.check(10.1,100.001)
     with pytest.raises(ValueError,match='sequence'):
@@ -284,6 +335,22 @@ def test_lease_does_not_hide_frozen_clock_owner_loss_or_unexpected_motion():
     assert lease.active_time(10.4)>lease.active_time(10.3)
     with pytest.raises(ValueError,match='revoked'):
         lease.update(dict(sequence=2,phase='stepping',sim_s=100.),10.4,100.)
+
+
+def test_lease_renewal_uses_reader_timestamp_and_cannot_ack_stale_input():
+    lease = simulation_lease_class()()
+    pause = dict(sequence=1, phase='paused', sim_s=100.)
+    assert lease.update(pause, 10., 100.)
+    # The main executor can be busy while the reader still gets heartbeats.
+    assert lease.update(pause, 11., 100., received_at=10.99)
+    assert lease.received == 10.99
+    lease.check(11., 100.)
+    # An ACK requires a current delivery, not merely processing an old packet.
+    step = dict(sequence=2, phase='stepping', sim_s=100.)
+    assert not lease.update(step, 12., 100., received_at=11.01)
+    assert lease.sequence == 1 and lease.phase == 'paused'
+    with pytest.raises(ValueError, match='heartbeat expired'):
+        lease.check(12., 100.)
 
 
 def test_synchronous_step_retains_reward_and_has_no_physical_gap_during_learner_delay(monkeypatch):

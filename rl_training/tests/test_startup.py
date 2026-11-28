@@ -190,3 +190,78 @@ def test_runtime_clock_timeout_is_infrastructure_fault_without_fake_reward():
     with pytest.raises(InfrastructureFault, match='ROS data/clock timeout during episode'):
         env.step(np.zeros(2))
     assert cleaned == [True]
+
+
+def test_pre_goal_tf_fresh_rejects_stale_amcl_and_accepts_fresh():
+    from threading import Lock
+    from types import SimpleNamespace
+    from geometry_msgs.msg import TransformStamped
+    from rclpy.time import Time
+    from features import TimedSamples
+    from ros_env import NinoResidualEnv
+
+    env = object.__new__(NinoResidualEnv)
+    env.cfg = {'sensor_timeout': 0.75}
+    env.sensor_processing = {'pose_max_gap_s': 0.06, 'imu_max_gap_s': 0.03}
+    transform = TransformStamped()
+    transform.header.stamp = Time(seconds=6.7).to_msg()
+    reward_imu = TimedSamples(0.03)
+    reward_imu.append(7.66, [0.0, 0.0, 0.0])
+    env.bridge = SimpleNamespace(
+        tf=SimpleNamespace(lookup_transform=lambda *args: transform),
+        get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=7.678)),
+        reward_imu=reward_imu,
+        data_lock=Lock(),
+    )
+    assert env._pre_goal_tf_fresh() is False
+    transform.header.stamp = Time(seconds=7.66).to_msg()
+    assert env._pre_goal_tf_fresh() is True
+
+
+def test_stale_pre_goal_tf_timeout_is_retryable_startup_fault(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import ros_env
+
+    env = object.__new__(ros_env.NinoResidualEnv)
+    env.closed = False
+    env.episode_index = 0
+    env.run_dir = tmp_path
+    env.context = None
+    env.executor = SimpleNamespace(add_node=lambda node: None)
+    env.cfg = {
+        'headless': True, 'max_path_deviation': 0.2, 'startup_timeout': 60.0,
+        'startup_progress_timeout': 15.0, 'residual_limit': 0.3,
+        'goal_x': 11.0, 'goal_y': 0.0, 'sensor_timeout': 0.75,
+    }
+    env.residual_enabled = True
+    env.map_path = Path('/test/map.yaml')
+    env._cleanup = lambda: None
+    env._renew_ros_context = lambda: None
+    env._start = lambda *args: None
+    env._wait_active = lambda names: None
+    env._service_ready = lambda client: None
+    env._result = lambda future, **kwargs: future
+
+    def client(kind, name):
+        if name == '/effort_drive/get_parameters':
+            return SimpleNamespace(call_async=lambda req: SimpleNamespace(
+                values=[SimpleNamespace(bool_value=True),
+                        SimpleNamespace(double_value=0.3),
+                        SimpleNamespace(double_value=0.2)]))
+        return SimpleNamespace(call_async=lambda req: SimpleNamespace(success=True, message='ready'))
+
+    bridge = SimpleNamespace(
+        pose_pub=SimpleNamespace(publish=lambda msg: None),
+        create_client=client,
+        navigator=SimpleNamespace(send_goal_async=lambda goal: pytest.fail('Goal must not be sent')),
+    )
+    monkeypatch.setattr(ros_env, 'Bridge', lambda *args: bridge)
+    monkeypatch.setattr(ros_env, 'Thread', lambda **kwargs: SimpleNamespace(start=lambda: None))
+
+    def wait(predicate, **kwargs):
+        if predicate == env._pre_goal_tf_fresh:
+            raise ros_env.RosWaitTimeout('stale AMCL TF')
+
+    env._wait = wait
+    with pytest.raises(StartupFault, match=r'fresh AMCL map->base_footprint transform.*before goal submission'):
+        env._reset_once()
