@@ -18,7 +18,8 @@ from stable_baselines3.common.monitor import Monitor
 import torch
 import yaml
 
-from ros_env import NinoResidualEnv, OBSERVATIONS, TRANSITION_TIMING_FIELDS
+from ros_env import (NinoResidualEnv, OBSERVATIONS, OBSERVATIONS_GATED,
+                     TRANSITION_TIMING_FIELDS, observation_names_for_config)
 from runtime import resolve_device, verify_model_device
 from episode_outcome import InfrastructureFault
 
@@ -61,7 +62,7 @@ class SACTimingCallback(BaseCallback):
 
 class AbsoluteMilestoneCallback(BaseCallback):
     """Mốc dựa num_timesteps thật; lưu sau learn/gradient cuối, đã đóng Gazebo."""
-    milestones = (50000, 70000, 100000)
+    milestones = (50000, 70000, 100000, 125000, 150000)
 
     def __init__(self, run):
         super().__init__()
@@ -107,6 +108,10 @@ def main():
     parser.add_argument('--checkpoint-every', type=int, default=100000)
     parser.add_argument('--goal-x', type=float)
     parser.add_argument('--max-episode-seconds', type=float)
+    parser.add_argument('--gate-override', type=float,
+                        help='Evaluation-only fixed gate in [0, 1] (e.g. 0.0 common-only, 1.0 always-open)')
+    parser.add_argument('--effort-drive-config',
+                        help='Optional override for environment.effort_drive_config (e.g. PID or ADRC baseline YAML)')
     display = parser.add_mutually_exclusive_group()
     display.add_argument('--gui', action='store_true', help='Open the Gazebo graphical client')
     display.add_argument('--headless', action='store_true', help='Run Gazebo without the graphical client')
@@ -123,6 +128,11 @@ def main():
         parser.error('--resume and --replay-buffer must be used together')
     if args.resume and args.mode not in ('train', 'smoke'):
         parser.error('--resume is only for train/smoke')
+    if args.gate_override is not None:
+        if args.mode != 'evaluate':
+            parser.error('--gate-override is only supported in evaluate mode')
+        if not 0.0 <= args.gate_override <= 1.0:
+            parser.error('--gate-override must be in [0, 1]')
     for value in (args.resume, args.replay_buffer):
         if value and not Path(value).is_file():
             parser.error(f'File not found: {value}')
@@ -130,10 +140,15 @@ def main():
     config = yaml.safe_load(Path(args.config).read_text())
     if args.world is not None:
         config['environment']['world'] = args.world
+        config['environment'].pop('worlds', None)
     if args.goal_x is not None:
         config['environment']['goal_x'] = args.goal_x
     if args.max_episode_seconds is not None:
         config['environment']['max_episode_seconds'] = args.max_episode_seconds
+    if args.gate_override is not None:
+        config['environment']['gate_override'] = args.gate_override
+    if args.effort_drive_config is not None:
+        config['environment']['effort_drive_config'] = args.effort_drive_config
     if args.gui or args.headless:
         config['environment']['headless'] = args.headless
     if args.mode == 'smoke':
@@ -145,9 +160,21 @@ def main():
     run = root/'runs'/(args.mode+'_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
     run.mkdir(parents=True)
     (run/'config.yaml').write_text(yaml.safe_dump(config, sort_keys=False))
+    action_mode = config['environment'].get('action_mode', 'direct')
+    frame_obs_names, obs_names = observation_names_for_config(config['environment'])
+    action_order = ['common', 'diff'] if action_mode == 'common_diff_gated' else ['left', 'right']
     metadata = dict(mode=args.mode, seed=args.seed, map=str(Path(args.map).resolve()),
                     world=config['environment'].get('world', 'long_hall.sdf'),
-                    observations=OBSERVATIONS, action_order=['left', 'right'],
+                    worlds=config['environment'].get('worlds'),
+                    action_mode=action_mode,
+                    gate_override=config['environment'].get('gate_override'),
+                    include_remaining=config['environment'].get('include_remaining', True),
+                    include_eso_disturbance=config['environment'].get('include_eso_disturbance', False),
+                    use_filtered_imu_obs=config['environment'].get('use_filtered_imu_obs', False),
+                    action_ema_alpha=float(config['environment'].get('action_ema_alpha', 1.0)),
+                    history_steps=int(config['environment'].get('history_steps', 1)),
+                    frame_observations=frame_obs_names,
+                    observations=obs_names, action_order=action_order,
                     action_scale_nm=config['environment']['residual_limit'],
                     model=str(Path(args.model).resolve()) if args.model else None,
                     deterministic=args.mode == 'evaluate',
@@ -158,7 +185,7 @@ def main():
                     resume_model=str(Path(args.resume).resolve()) if args.resume else None,
                     resume_replay=str(Path(args.replay_buffer).resolve()) if args.replay_buffer else None,
                     target_timesteps=args.steps, checkpoint_every=args.checkpoint_every,
-                    checkpoint_mode=('absolute_50000_70000_100000_after_session_close'
+                    checkpoint_mode=('absolute_50000_70000_100000_125000_150000_after_session_close'
                         if config.get('reward',{}).get('version')=='integrated_tracking_vibration_v2'
                         else 'periodic_legacy'),
                     device=device, device_info=device_info, torch=torch.__version__, policy_validated=False)
@@ -259,7 +286,7 @@ def main():
                                     outcome=info['outcome'], path_sha256=info['path_sha256'],
                                     planning_requests=info['planning_requests']))
                 results[-1].update({key:info[key] for key in (
-                    'nav2_succeeded','amcl_task_pass','mission_pass','amcl_goal_xy_m',
+                    'world','nav2_succeeded','amcl_task_pass','mission_pass','amcl_goal_xy_m',
                     'amcl_goal_yaw_rad','mission_max_cross_track_m','reward_version') if key in info})
                 (run/'result.json').write_text(json.dumps(results, indent=2))
                 print(json.dumps(results[-1]), flush=True)

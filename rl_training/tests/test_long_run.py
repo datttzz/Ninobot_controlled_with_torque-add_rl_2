@@ -26,6 +26,10 @@ def test_absolute_milestone_uses_model_count_and_keeps_paired_evidence(tmp_path)
     with pytest.raises(FileExistsError):callback.save_completed(model)
     model.num_timesteps=70001;callback.save_completed(model)
     assert not (tmp_path/'checkpoints/step_70000').exists()
+    for step in (125000, 150000):
+        model.num_timesteps=step
+        callback.save_completed(model)
+        assert (tmp_path/f'checkpoints/step_{step}/checkpoint.json').exists()
 
 
 def test_resume_uses_total_target_instead_of_adding_another_50m():

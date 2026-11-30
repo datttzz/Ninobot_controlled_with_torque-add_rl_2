@@ -74,10 +74,11 @@ class PotholeWorldTests(unittest.TestCase):
             for _, n_idx in face:
                 declared = self.normals[n_idx]
                 self.assertAlmostEqual(dot(normal, declared) / mag, 1.0, places=6)
-            # Every upward-facing driving surface must have a gentle slope <= 15 degrees.
+            # Every upward-facing driving surface must have a gentle slope <= 25 degrees
+            # (gentle ~12.5 deg rim + realistic +/-3 mm bumpy floor inside cavities).
             if normal[2] > 0:
                 slope_deg = math.degrees(math.acos(min(1.0, normal[2] / mag)))
-                self.assertLessEqual(slope_deg, 15.0)
+                self.assertLessEqual(slope_deg, 25.0)
             else:
                 # Only bottom (z=0) or outer y=+/-1 side walls may be non-upward.
                 self.assertTrue(
@@ -89,16 +90,22 @@ class PotholeWorldTests(unittest.TestCase):
             self.assertEqual(edges[(j, i)], 1)
         self.assertGreater(volume, 0.0)
 
-    def test_exact_2cm_depth_and_clear_spawn_and_goal_zones(self):
+    def test_exact_2cm_depth_circular_potholes_and_bumpy_interior(self):
         xs = [v[0] for v in self.vertices]
         zs = [v[2] for v in self.vertices]
         self.assertAlmostEqual(min(xs), 0.80)
         self.assertAlmostEqual(max(xs), 10.20)
         self.assertAlmostEqual(min(zs), 0.0)
-        self.assertAlmostEqual(max(zs), 0.022)
-        # Interior top vertices include pothole/trench bottoms at z=0.002 -> exact 2.0 cm depth.
-        interior_top_zs = [v[2] for v in self.vertices if 1.0 <= v[0] <= 10.0 and v[2] > 1e-6]
-        self.assertAlmostEqual(max(interior_top_zs) - min(interior_top_zs), 0.020)
+        self.assertAlmostEqual(max(zs), 0.024)
+        # Circular pothole core around (2.0, +0.20) must have ~2 cm nominal depth and non-flat bumpy floor.
+        core_zs = [v[2] for v in self.vertices if v[2] > 1e-6 and math.hypot(v[0]-2.0, v[1]-0.20) <= 0.11]
+        self.assertGreater(len(core_zs), 5)
+        self.assertGreater(max(core_zs) - min(core_zs), 0.002)  # Bumpy interior floor
+        mean_depth = 0.024 - sum(core_zs) / len(core_zs)
+        self.assertTrue(0.017 <= mean_depth <= 0.023)
+        # Corner of enclosing square (r = 0.18*sqrt(2) > 0.20) must remain at deck height (circular, not square).
+        corner_zs = [v[2] for v in self.vertices if abs(v[0]-2.18) <= 0.025 and abs(v[1]-0.38) <= 0.025 and v[2] > 1e-6]
+        self.assertTrue(corner_zs and all(abs(z - 0.024) < 1e-6 for z in corner_zs))
 
     def test_2d_map_matches_hall_01(self):
         self.assertEqual((ROOT / 'maps/hall_pothole_2cm.pgm').read_bytes(),

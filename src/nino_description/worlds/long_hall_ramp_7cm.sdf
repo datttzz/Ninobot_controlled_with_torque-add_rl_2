@@ -14,7 +14,6 @@
       <background>0.08 0.09 0.12 1</background>
       <shadows>true</shadows>
     </scene>
-    <!-- Interior lamps keep the closed hall evenly lit. -->
     <light name="lamp_01" type="point">
       <pose>1 0 2.7 0 0 0</pose>
       <cast_shadows>false</cast_shadows>
@@ -63,14 +62,6 @@
         <quadratic>0.01</quadratic>
       </attenuation>
     </light>
-    <!--
-      Closed hall dimensions:
-        inside X: -2.0 m to 12.0 m (14 m long)
-        inside Y: -2.0 m to  2.0 m (4 m clear width)
-        inside Z:  0.0 m to  3.0 m
-      The side-wall centres are at Y +/-2.1 with 0.2 m thickness, so their
-      inside faces are exactly Y +/-2.0.
-    -->
     <model name="enclosed_hall">
       <static>true</static>
       <link name="structure">
@@ -207,7 +198,6 @@
         </visual>
       </link>
     </model>
-    <!-- Two 7cm-high platforms: each 0.27m up + 0.50m flat + 0.27m down, 2m wide. Centres x=3 and 8.04: 4m clear gap edge-to-edge. -->
     <model name="ramp_7cm_01">
       <static>true</static>
       <pose>3 0 0 0 0 0</pose>
@@ -274,6 +264,41 @@
             <ambient>0.08 0.08 0.08 1</ambient>
             <diffuse>0.16 0.16 0.16 1</diffuse>
             <specular>0.03 0.03 0.03 1</specular>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="arch_ramp_7cm_01">
+      <static>true</static>
+      <pose>5.52 0 0 0 0 0</pose>
+      <link name="arch">
+        <collision name="arch_collision">
+          <geometry>
+            <mesh>
+              <uri>../meshes/arch_ramp_7cm.obj</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+          <surface>
+            <friction>
+              <ode>
+                <mu>1.0</mu>
+                <mu2>1.0</mu2>
+              </ode>
+            </friction>
+          </surface>
+        </collision>
+        <visual name="arch_visual">
+          <geometry>
+            <mesh>
+              <uri>../meshes/arch_ramp_7cm.obj</uri>
+              <scale>1 1 1</scale>
+            </mesh>
+          </geometry>
+          <material>
+            <ambient>0.18 0.14 0.06 1</ambient>
+            <diffuse>0.55 0.42 0.10 1</diffuse>
+            <specular>0.06 0.06 0.06 1</specular>
           </material>
         </visual>
       </link>

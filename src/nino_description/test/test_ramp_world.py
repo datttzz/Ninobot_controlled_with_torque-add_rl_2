@@ -42,7 +42,8 @@ class RampWorldTests(unittest.TestCase):
         self.assertEqual(self.world.get('name'),self.original.get('name'))
 
     def test_no_cables_and_two_static_platforms_with_four_metre_clear_gap(self):
-        self.assertEqual({e.get('name') for e in self.world.findall('model')},{'enclosed_hall','ramp_7cm_01','ramp_7cm_02'})
+        self.assertEqual({e.get('name') for e in self.world.findall('model')},
+                         {'enclosed_hall', 'ramp_7cm_01', 'ramp_7cm_02', 'arch_ramp_7cm_01'})
         self.assertFalse(self.world.findall('.//cylinder'))
         poses=[]
         for ramp in self.ramps:
@@ -57,6 +58,29 @@ class RampWorldTests(unittest.TestCase):
             self.assertEqual(pose[1:],[0.,0.,0.,0.,0.]);poses.append(pose)
             self.assertTrue(-2<pose[0]-.52 and pose[0]+.52<12)
         self.assertAlmostEqual((poses[1][0]-.52)-(poses[0][0]+.52),4.)
+        arch = self.world.find("model[@name='arch_ramp_7cm_01']")
+        self.assertEqual(arch.findtext('static'), 'true')
+        arch_pose = list(map(float, arch.findtext('pose').split()))
+        self.assertEqual(arch_pose, [5.52, 0., 0., 0., 0., 0.])
+        arch_verts, arch_faces = [], []
+        for line in (DESCRIPTION / 'meshes/arch_ramp_7cm.obj').read_text().splitlines():
+            fields = line.split()
+            if not fields:
+                continue
+            if fields[0] == 'v':
+                arch_verts.append(tuple(map(float, fields[1:])))
+            elif fields[0] == 'f':
+                arch_faces.append([int(tok.split('//')[0]) - 1 for tok in fields[1:]])
+        sizes = [max(v[k] for v in arch_verts) - min(v[k] for v in arch_verts) for k in range(3)]
+        for actual, expected in zip(sizes, (0.55, 2.0, 0.07)):
+            self.assertAlmostEqual(actual, expected, places=5)
+        arch_edges = Counter()
+        for f in arch_faces:
+            for i, j in zip(f, f[1:] + f[:1]):
+                arch_edges[(i, j)] += 1
+        for (i, j), cnt in arch_edges.items():
+            self.assertEqual(cnt, 1)
+            self.assertEqual(arch_edges[(j, i)], 1)
 
     def test_exact_dimensions_and_closed_outward_mesh_volume(self):
         self.assertEqual(len(self.vertices),8)

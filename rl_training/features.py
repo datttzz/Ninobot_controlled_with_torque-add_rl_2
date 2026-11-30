@@ -10,6 +10,111 @@ class SensorWindowError(ValueError):
     """Không đủ dữ liệu nguồn để tính reward, không phải thất bại điều khiển."""
 
 
+class AsymmetricGate:
+    """Soft IMU asymmetry gate modulating differential residual torque.
+
+    Uses body roll and roll-rate (gyro_x): remains ~0 on flat segments, normal
+    flat turns, and symmetric ramps/trenches, while opening smoothly to 1 on
+    angled cables or single-wheel potholes.
+
+    Supports two norms:
+    - norm='linf' (default): max of per-axis deadzone ramps.
+    - norm='l2': smooth Euclidean asymmetry energy
+        e_asym = sqrt((roll/roll_scale)^2 + (gyro_x/gyro_x_scale)^2)
+        g_raw  = clip((e_asym - delta_dead) / (delta_full - delta_dead), 0, 1)
+    """
+    def __init__(self, roll_deadzone_deg=0.5, roll_scale_deg=1.5,
+                 gyro_x_deadzone_rad_s=0.15, gyro_x_scale_rad_s=0.35,
+                 decay=0.5, norm='linf', delta_dead=0.25, delta_full=1.0):
+        if (roll_deadzone_deg < 0 or roll_scale_deg <= 0
+                or gyro_x_deadzone_rad_s < 0 or gyro_x_scale_rad_s <= 0
+                or not 0.0 <= decay < 1.0
+                or norm not in ('linf', 'l2')
+                or delta_dead < 0 or delta_full <= delta_dead):
+            raise ValueError('Invalid AsymmetricGate parameters')
+        self.roll_deadzone = float(roll_deadzone_deg)*pi/180.0
+        self.roll_scale = float(roll_scale_deg)*pi/180.0
+        self.gyro_x_deadzone = float(gyro_x_deadzone_rad_s)
+        self.gyro_x_scale = float(gyro_x_scale_rad_s)
+        self.decay = float(decay)
+        self.norm = str(norm)
+        self.delta_dead = float(delta_dead)
+        self.delta_full = float(delta_full)
+        self.value = 0.0
+
+    def reset(self):
+        self.value = 0.0
+
+    def peek(self, roll_rad, gyro_x_rad_s):
+        if self.norm == 'l2':
+            e_asym = hypot(float(roll_rad)/self.roll_scale,
+                           float(gyro_x_rad_s)/self.gyro_x_scale)
+            raw = float(np.clip((e_asym-self.delta_dead)/(self.delta_full-self.delta_dead),
+                                0.0, 1.0))
+        else:
+            s_roll = max(0.0, (abs(float(roll_rad))-self.roll_deadzone)/self.roll_scale)
+            s_gx = max(0.0, (abs(float(gyro_x_rad_s))-self.gyro_x_deadzone)/self.gyro_x_scale)
+            raw = min(1.0, max(s_roll, s_gx))
+        return max(raw, self.decay*self.value)
+
+    def commit(self, value):
+        self.value = float(np.clip(value, 0.0, 1.0))
+        return self.value
+
+
+def decode_gated_residual(action, gate, common_limit, diff_limit, total_limit):
+    """Map [a_common, a_diff] in [-1, 1]^2 to bounded [tau_L, tau_R] (N.m)."""
+    a = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
+    g = float(np.clip(gate, 0.0, 1.0))
+    common = float(a[0])*float(common_limit)
+    diff = g*float(a[1])*float(diff_limit)
+    left = float(np.clip(common-diff, -total_limit, total_limit))
+    right = float(np.clip(common+diff, -total_limit, total_limit))
+    return np.array([left, right], dtype=np.float64), common, diff
+
+
+class ObservationHistory:
+    """Idempotent fixed-length frame stack for short-horizon dynamics (e.g. casters).
+
+    peek() returns the stacked vector without mutating state so observation retries
+    cannot shift history; commit() advances the buffer once per environment transition.
+    """
+    def __init__(self, frame_dim, steps=1):
+        if not isinstance(steps, int) or steps < 1 or frame_dim < 1:
+            raise ValueError('ObservationHistory requires positive integer frame_dim and steps')
+        self.frame_dim = int(frame_dim)
+        self.steps = int(steps)
+        self.buffer = deque(maxlen=self.steps)
+
+    def reset(self):
+        self.buffer.clear()
+
+    def peek(self, frame):
+        arr = np.asarray(frame, dtype=np.float32)
+        if arr.shape != (self.frame_dim,):
+            raise ValueError(f'Expected frame shape ({self.frame_dim},), got {arr.shape}')
+        if self.steps == 1:
+            return arr.copy()
+        if not self.buffer:
+            frames = [arr] * self.steps
+        else:
+            frames = list(self.buffer)[-(self.steps - 1):] + [arr]
+            if len(frames) < self.steps:
+                frames = [frames[0]] * (self.steps - len(frames)) + frames
+        return np.concatenate(frames, axis=0).astype(np.float32, copy=False)
+
+    def commit(self, frame):
+        arr = np.asarray(frame, dtype=np.float32).copy()
+        if arr.shape != (self.frame_dim,):
+            raise ValueError(f'Expected frame shape ({self.frame_dim},), got {arr.shape}')
+        if not self.buffer:
+            for _ in range(self.steps):
+                self.buffer.append(arr.copy())
+        else:
+            self.buffer.append(arr)
+        return self.peek(arr)
+
+
 class TimedSamples:
     """Bộ đệm nguồn hữu hạn; tích phân causal ZOH, mỗi mẫu lọc đúng một lần.
 
