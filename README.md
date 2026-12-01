@@ -1,5 +1,8 @@
 # Nino Robot — ROS 2 Jazzy, Gazebo Sim, sensors, and torque control
 
+Hướng dẫn tiếng Việt cho Ubuntu trực tiếp trên laptop:
+[Các bước chạy mô phỏng, baseline và RL](HUONG_DAN_CHAY_TREN_LAPTOP.md).
+
 This ROS 2 workspace contains the Nino differential-drive AMR description,
 Gazebo Sim Harmonic world, wheel-torque control stack, IMU, wheel encoders, and
 2D lidar. The robot spawns at world pose `0 0 0` and can be driven through
@@ -57,6 +60,7 @@ sudo apt install ros-jazzy-ros-gz ros-jazzy-xacro \
   ros-jazzy-gz-ros2-control ros-jazzy-controller-manager \
   ros-jazzy-effort-controllers \
   ros-jazzy-joint-state-broadcaster ros-jazzy-ros2controlcli ros-jazzy-rviz2 \
+  ros-jazzy-navigation2 ros-jazzy-nav2-bringup ros-jazzy-slam-toolbox \
   python3-colcon-common-extensions
 ```
 
@@ -257,8 +261,24 @@ as a final independent backstop.
 
 ## Nav2 and Linorobot2 compatibility
 
-No Nav2 nodes are included or launched yet. The default simulation already
-provides the mobile-base interfaces Nav2 needs:
+`nino_navigation` provides SLAM Toolbox mapping, map saving with Nav2's map
+saver, and AMCL + Nav2 navigation on saved maps. Follow
+[the mapping and navigation guide (Vietnamese)](NAVIGATION.md) for container
+commands and RViz steps. Start the simulation once, then use either:
+
+```bash
+ros2 launch nino_navigation mapping.launch.py
+# After saving a map and stopping mapping:
+ros2 launch nino_navigation navigation.launch.py map:=/ros2_ws/maps/hall_01.yaml
+```
+
+Navigation now defaults to fixed-path episodes: compute one global path, follow
+that original path, and fail/stop when measured cross-track error exceeds
+`max_path_deviation` (default 0.20 m). Reset with
+`ros2 service call /episode/reset std_srvs/srv/Trigger '{}'` before the next goal.
+Use `fixed_path:=false` only to restore the original Nav2 replanning workflow.
+
+The default simulation provides the mobile-base interfaces Nav2 needs:
 
 - `/cmd_vel` — `geometry_msgs/msg/Twist`
 - `/odom` — `nav_msgs/msg/Odometry`
@@ -301,6 +321,12 @@ navigation/SLAM nodes against Nino's standard topics instead.
 
 ## Moving from Gazebo to Xiaomi CyberGear hardware
 
+Residual SAC integration for Gazebo is available under
+[`rl_training/`](rl_training/README.md). Normal simulation keeps residual torque
+disabled. Follow that guide for baseline runs, a short SAC smoke test, training,
+evaluation and IMU/path/torque plots. This is an experimental training pipeline,
+not a validated policy for hardware.
+
 `gz_ros2_control/GazeboSimSystem` is simulation-only. On the physical robot,
 replace that hardware plugin with a ros2_control `SystemInterface` that:
 
@@ -327,9 +353,86 @@ The modeled moving mass is `4.6888672492 kg`; its aggregate center of mass in
 `base_footprint` is approximately `[0.056018, 0.0, 0.127546] m`. Every inertia
 tensor is positive definite and satisfies the rigid-body triangle conditions.
 
-The default closed hall is 34 m long and 4 m wide. Its fourteen cable bumps
-vary from 16–44 mm diameter and −22° to +24°. Every angled cable length is
+The default closed hall is 14 m long and 4 m wide. Its fourteen cable bumps
+vary from 10–27.5 mm diameter and −22° to +24°. Every angled cable length is
 `4.0 / cos(angle)`, so it reaches both inner wall faces.
+
+## Hành lang không dây, hai bục lên → phẳng → xuống cao 7 cm
+
+Map: `maps/hall_ramp_7cm.yaml`; world:
+`src/nino_description/worlds/long_hall_ramp_7cm.sdf`.
+Sàn, tường, đèn và thông số vật lý giữ như hành lang của `hall_01.yaml`,
+nhưng toàn bộ 14 dây đã được bỏ. Bản gốc vẫn được giữ riêng.
+
+Có **hai bục hình thang giống nhau**, collision và visual trùng nhau:
+
+- Cao **0,07 m**, rộng ngang Y **2 m**.
+- Theo hướng chạy X: **0,27 m dốc lên + 0,50 m mặt phẳng + 0,27 m dốc xuống**,
+  tổng chiều dài mỗi bục **1,04 m**. Hai mặt nghiêng có góc khoảng **14,53°**.
+- Bục 1 tâm `(3, 0)`, chiếm `x=2,48..3,52 m`.
+- Bục 2 tâm `(8,04, 0)`, chiếm `x=7,52..8,56 m`.
+- **Khoảng sàn trống giữa hai mép bục là 4 m**, tâm cách nhau 5,04 m.
+
+Không còn cạnh rơi thẳng đứng ở hai đầu; đi từ +X hay −X đều có đoạn lên,
+đoạn phẳng và đoạn xuống. Mặt phẳng dài 50 cm là giá trị chọn bổ sung vì ảnh
+không ghi chiều dài đoạn này; mỗi đoạn nghiêng giữ chiều chạy 27 cm như trước.
+
+YAML/PGM là map **2D** nên giữ nguyên pixel, origin và resolution của hall_01;
+khối dốc thấp nằm trong world **3D**, không tô thành tường trên occupancy map.
+Chọn đúng world dưới đây mới có dốc để bánh xe tiếp xúc.
+
+Terminal 1 trên laptop (hoặc thư mục `/ros2_ws` trong container):
+
+```bash
+cd /home/tiendat/project/Ninobot_controlled_with_torque-add_rl_2
+source /opt/ros/jazzy/setup.bash
+colcon build --packages-select nino_description
+source install/setup.bash
+ros2 launch nino_description sim.launch.py \
+  world:=long_hall_ramp_7cm.sdf world_name:=long_hall rviz:=false
+```
+
+Nếu cần Nav2, mở Terminal 2 và dùng map mới:
+
+```bash
+cd /home/tiendat/project/Ninobot_controlled_with_torque-add_rl_2
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+ros2 launch nino_navigation navigation.launch.py map:="$PWD/maps/hall_ramp_7cm.yaml"
+```
+
+Giữ đường đi gần `y=0` để qua giữa hai bục rộng 2 m. Internal world name vẫn là `long_hall` để giữ tương thích
+với dịch vụ spawn/clock hiện có. Không đổi URDF, gain điều khiển hoặc reward.
+Khi train SAC, chọn cả map 2D và world 3D bằng `--world`; chỉ đổi map YAML
+không tự chuyển địa hình Gazebo. Train mới 10.000 step, không GUI:
+
+```bash
+source rl_training/.venv/bin/activate
+python -u rl_training/train.py --mode train \
+  --map "$PWD/maps/hall_ramp_7cm.yaml" \
+  --world long_hall_ramp_7cm.sdf --steps 10000 --device cuda
+```
+
+Dừng mô phỏng/Nav2/teleop mở thủ công trước khi train. Môi trường tự mở và
+đóng mô phỏng theo episode; world được lưu cùng config/metadata của run.
+
+Kiểm tra hình học/map (không train):
+
+```bash
+/usr/bin/python3 -m pytest -q src/nino_description/test/test_ramp_world.py
+```
+
+Đã kiểm tra SDF hợp lệ, build package và thử tiếp xúc Gazebo headless: các
+quả cầu được đỡ trên đoạn lên, mặt phẳng và đoạn xuống của cả hai bục; khoảng
+giữa hai bục vẫn là sàn gốc.
+
+World dốc dùng riêng `config/hall_ramp.gui.config`: camera khởi đầu trong
+hành lang, cao 1 m để quan sát cả robot và bục. Mặt sàn vật lý/hiển thị là
+`z=0`; đáy mesh bục cũng `z=0`, mặt cao nhất `z=0,07`. Đáy bánh chủ động
+từ mesh CAD ở khoảng `z=0,000042 m` khi spawn, caster ở sát `z=0`.
+Nếu camera bị kéo xuống dưới mức cao 7 cm rồi nhìn xuống, near-clipping và
+phối cảnh có thể làm bục/bánh trông như chìm. Không nâng URDF hoặc hạ sàn
+để che lỗi góc nhìn; các world khác giữ cấu hình GUI mặc định cũ.
 # Ninobot_controlled_with_torque
 # Ninobot_controlled_with_torque
 # Ninobot_controlled_with_torque

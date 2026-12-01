@@ -16,6 +16,7 @@ from launch.event_handlers import OnProcessExit
 from launch.substitutions import (
     Command,
     EnvironmentVariable,
+    EqualsSubstitution,
     IfElseSubstitution,
     LaunchConfiguration,
     PathJoinSubstitution,
@@ -66,9 +67,7 @@ def generate_launch_description():
         [package_share, "worlds", LaunchConfiguration("world")]
     )
     xacro_file = PathJoinSubstitution([package_share, "urdf", "nino.urdf.xacro"])
-    effort_drive_config = PathJoinSubstitution(
-        [control_share, "config", "effort_drive.yaml"]
-    )
+    effort_drive_config = LaunchConfiguration('effort_drive_config')
     rviz_config = PathJoinSubstitution([package_share, "rviz", "sensors.rviz"])
     bridge_config = PathJoinSubstitution([package_share, "config", "bridge.yaml"])
     robot_description = ParameterValue(Command(["xacro ", xacro_file]), value_type=str)
@@ -86,6 +85,17 @@ def generate_launch_description():
             "-v",
             LaunchConfiguration("verbosity"),
             world,
+            # This closed hall needs an interior, above-floor camera. An
+            # exterior default view makes users zoom through walls/floor.
+            IfElseSubstitution(
+                EqualsSubstitution(LaunchConfiguration("world"), "long_hall_ramp_7cm.sdf"),
+                if_value=["--gui-config=", PathJoinSubstitution([package_share, "config", "hall_ramp.gui.config"])],
+                else_value=IfElseSubstitution(
+                    EqualsSubstitution(LaunchConfiguration("world"), "long_hall_pothole_2cm.sdf"),
+                    if_value=["--gui-config=", PathJoinSubstitution([package_share, "config", "hall_ramp.gui.config"])],
+                    else_value="",
+                ),
+            ),
             "--force-version",
             "8",
         ],
@@ -134,6 +144,8 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration("start_effort_drive")),
         parameters=[effort_drive_config, {
             "use_sim_time": True,
+            "enable_residual": ParameterValue(
+                LaunchConfiguration("enable_residual"), value_type=bool),
             "max_wheel_torque": ParameterValue(
                 LaunchConfiguration("max_wheel_torque"), value_type=float
             ),
@@ -154,6 +166,11 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        DeclareLaunchArgument('effort_drive_config', default_value=PathJoinSubstitution(
+            [control_share, 'config', 'effort_drive.yaml'])),
+        DeclareLaunchArgument(
+            "enable_residual", default_value="false",
+            description="Enable bounded RL torque residual during fixed-path FOLLOWING only"),
         DeclareLaunchArgument(
             "verbosity",
             default_value="2",

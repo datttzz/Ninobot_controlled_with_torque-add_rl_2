@@ -1,0 +1,34 @@
+# Multi-terrain 1st-order LADRC (2nd-order Linear ESO) optimized at 0.75 m/s.
+# Physical inertia midpoint: b0_lin = 98.8, b0_yaw = 125.3 -> b0 = 112.0 rad/(s^2*N.m).
+# Gao-Herbst bandwidth parameterization:
+#   omega_c = 84.0 rad/s (K_p_eff = omega_c / b0 = 0.75 N.m/(rad/s))
+#   omega_o = 252.0 rad/s (3.0 * omega_c; discrete pole exp(-omega_o * 0.001) = 0.777 at 1 kHz)
+effort_drive:
+  ros__parameters:
+    use_sim_time: true
+    left_wheel_joint: left_wheel_joint
+    right_wheel_joint: right_wheel_joint
+    wheel_radius: 0.0625
+    wheel_separation: 0.34273666
+    adrc_enabled: true
+    adrc_b0: 112.0
+    adrc_omega_c: 84.0
+    adrc_omega_o: 252.0
+    adrc_disturbance_limit: 1.5
+    velocity_kp: 0.3
+    velocity_ki: 0.1
+    integral_limit: 4.0
+    max_wheel_speed: 15.0
+    max_wheel_acceleration: 12.0
+    max_wheel_torque: 12.0
+    max_velocity_control_torque: 2.0
+    max_effort_rate: 10.0
+    command_timeout: 0.5
+    torque_command_timeout: 0.25
+    control_rate: 1000.0
+    odom_publish_rate: 50.0
+    torque_status_publish_rate: 50.0
+    odom_topic: /odom
+    odom_frame_id: odom
+    base_frame_id: base_footprint
+    publish_odom_tf: true

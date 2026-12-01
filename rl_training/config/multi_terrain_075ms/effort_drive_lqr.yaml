@@ -1,0 +1,38 @@
+# Multi-terrain Coupled Planar LQI (LQR via exact 2x2 CARE) baseline at 0.75 m/s.
+# URDF nominal rigid-body parameters: M_eff = 5.18 kg, I_eff = 0.120 kg.m^2, b_n = 0.02.
+effort_drive:
+  ros__parameters:
+    use_sim_time: true
+    left_wheel_joint: left_wheel_joint
+    right_wheel_joint: right_wheel_joint
+    wheel_radius: 0.0625
+    wheel_separation: 0.34273666
+    lqr_enabled: true
+    lqr_mass_eff: 5.18
+    lqr_yaw_inertia_eff: 0.120
+    lqr_joint_damping: 0.02
+    lqr_q_linear: 120.0
+    lqr_q_linear_int: 800.0
+    lqr_r_linear: 1.0
+    lqr_q_yaw: 25.0
+    lqr_q_yaw_int: 100.0
+    lqr_r_yaw: 1.0
+    lqr_integral_limit_linear: 0.5
+    lqr_integral_limit_yaw: 1.0
+    velocity_kp: 0.3
+    velocity_ki: 0.1
+    integral_limit: 4.0
+    max_wheel_speed: 15.0
+    max_wheel_acceleration: 12.0
+    max_wheel_torque: 12.0
+    max_velocity_control_torque: 2.0
+    max_effort_rate: 10.0
+    command_timeout: 0.5
+    torque_command_timeout: 0.25
+    control_rate: 1000.0
+    odom_publish_rate: 50.0
+    torque_status_publish_rate: 50.0
+    odom_topic: /odom
+    odom_frame_id: odom
+    base_frame_id: base_footprint
+    publish_odom_tf: true

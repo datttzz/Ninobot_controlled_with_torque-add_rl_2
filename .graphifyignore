@@ -1,0 +1,12 @@
+# Exclude historical archives, generated reports, live training runs, build dirs, and venv
+archive/
+benchmark_results/
+rl_training/runs/
+rl_training/.venv/
+build/
+install/
+log/
+.pytest_cache/
+__pycache__/
+DANH_MUC_FILE_REPO.html
+graphify-out/

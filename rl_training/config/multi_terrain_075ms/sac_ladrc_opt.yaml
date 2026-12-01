@@ -1,0 +1,79 @@
+# Proposed Method v2 (Journal-Grade): Optimized LADRC/LESO (1000 Hz) + Physics-Guided Residual SAC (10 Hz).
+# Base controller: LADRC_opt (b0=112.0, wc=84.0, wo=252.0) — 97.4% baseline pass rate, #1 classical reward.
+# SAC v2 upgrades:
+#   1. Physics-Guided IMU + Cross-Track Error L2 Gate (deadzone 1.4 cm on flat; opens smoothly on ramps/potholes/cables).
+#   2. Zero-Initialized Residual Actor (mu=0, log_std=-2.5) so policy starts strictly at LADRC_opt performance.
+#   3. DreamerV3 Symlog Training Reward Transform (sign(r)*ln(1+|r|)) balancing long_hall (-266 vib) vs ramp/pothole (+230).
+#   4. Anti-chattering refinement: tighter residual bounds (0.16/0.10 N.m), EMA alpha=0.30, smoothness=0.35.
+environment:
+  world: long_hall.sdf
+  worlds:
+    - long_hall.sdf
+    - long_hall_ramp_7cm.sdf
+    - long_hall_pothole_2cm.sdf
+  nav2_params_file: rl_training/config/multi_terrain_075ms/nav2.yaml
+  effort_drive_config: rl_training/config/multi_terrain_075ms/effort_drive_adrc_opt.yaml
+  goal_x: 11.0
+  goal_y: 0.0
+  max_path_deviation: 0.2
+  residual_limit: 0.20
+  include_remaining: false
+  include_eso_disturbance: true
+  eso_disturbance_scale: 1.5
+  use_filtered_imu_obs: true
+  action_ema_alpha: 0.30
+  history_steps: 3
+  action_mode: common_diff_gated
+  common_residual_limit: 0.16
+  diff_residual_limit: 0.10
+  asymmetric_gate:
+    norm: l2
+    roll_scale_deg: 2.0
+    gyro_x_scale_rad_s: 0.45
+    cross_track_scale_m: 0.04
+    delta_dead: 0.35
+    delta_full: 1.0
+    decay: 0.5
+  step_seconds: 0.1
+  max_episode_seconds: 90.0
+  sensor_timeout: 0.75
+  startup_timeout: 60.0
+  startup_progress_timeout: 15.0
+  startup_attempts: 3
+  headless: true
+  synchronous_steps: true
+  reference_path_file: rl_training/config/reference_hall01.json
+reward:
+  version: integrated_tracking_vibration_v2
+  progress: 20.0
+  tracking: 1.0
+  vibration: 1.0
+  cross_track_ref_m: 0.05
+  heading_ref_rad: 0.25
+  ay_ref_m_s2: 1.41715590352671
+  az_ref_m_s2: 1.94973166346566
+  effort: 0.02
+  smoothness: 0.35
+  time: 0.05
+  success: 30.0
+  failure: -30.0
+sac:
+  learning_rate: 0.0003
+  buffer_size: 150000
+  learning_starts: 1000
+  batch_size: 256
+  gamma: 0.99
+  tau: 0.005
+  train_freq: 1
+  gradient_steps: 1
+  zero_init_actor: true
+  zero_init_log_std: -2.5
+  reward_transform: symlog
+  net_arch:
+  - 128
+  - 128
+sensor_processing:
+  cutoff_hz: 5.0
+  imu_max_gap_s: 0.03
+  pose_max_gap_s: 0.06
+  imu_period_s: 0.02
