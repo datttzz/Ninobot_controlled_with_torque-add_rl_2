@@ -21,7 +21,8 @@ def run_milestones(args):
     root=Path(__file__).resolve().parents[1]
     source=Path(args.resume_train_run).resolve()
     config=yaml.safe_load((source/'config.yaml').read_text())
-    if config.get('reward',{}).get('version')!='integrated_tracking_vibration_v2':
+    if config.get('reward',{}).get('version') not in (
+            'integrated_tracking_vibration_v2', 'integrated_tracking_vibration_v3'):
         raise ValueError('Milestone run requires the verified NEW-reward model/replay pair')
     if active_jobs():raise RuntimeError(f'Other jobs active: {active_jobs()}')
     output=Path(args.output).resolve();output.mkdir(parents=True,exist_ok=False)

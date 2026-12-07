@@ -1,0 +1,19 @@
+\begin{table*}[t]
+\centering
+\caption{In-Distribution Multi-Terrain Benchmark Comparison (3 Terrains, 30 Episodes/Controller, Synchronized 50 ms Step / 1000 Hz Inner Loop).}
+\label{tab:indist_comparison}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lrrrrrrrrrr}
+\toprule
+Controller & Pass (\%) & RMSE (cm) & Max CT (cm) & Head. ($^\circ$) & $A_y$ (m/s$^2$) & $A_z$ (m/s$^2$) & Jerk (m/s$^3$) & Time (s) & $\tau_{\text{RMS}}$ (N$\cdot$m) & Slew (\%) \\
+\midrule
+PID & 73.3 & 5.72 $\pm$ 3.12 & 13.65 & 2.44 & \textbf{1.84} & 3.12 & 135.0 & \textbf{15.30} & \textbf{0.42} & 35.9 \\
+LQR / LQI & 93.3 & 3.30 $\pm$ 1.58 & 7.91 & \textbf{2.02} & 2.05 & 3.04 & 134.9 & 17.62 & 0.44 & 50.8 \\
+SMC (ISMC) & 90.0 & 4.30 $\pm$ 2.85 & 10.34 & 2.72 & 2.22 & 3.26 & 141.1 & 16.93 & 0.45 & 55.0 \\
+Classical LADRC & 80.0 & 5.05 $\pm$ 2.84 & 11.97 & 3.03 & 1.94 & 3.29 & 144.7 & 16.61 & 0.43 & \textbf{30.6} \\
+Pure Dec-LADRC & 93.3 & 3.69 $\pm$ 1.56 & 9.07 & 2.22 & 2.25 & 3.44 & 153.1 & 18.02 & 0.44 & 54.7 \\
+Dec-LADRC + SAC (Speed-Only) & 96.7 & 3.67 $\pm$ 1.76 & 9.01 & 2.27 & 2.00 & 3.26 & 144.2 & 17.87 & 0.44 & 53.6 \\
+\textbf{Dec-LADRC + SAC v3 (Ours)} & \textbf{100.0} & \textbf{2.75 $\pm$ 1.24} & \textbf{7.19} & 2.73 & 1.95 & \textbf{2.90} & \textbf{128.7} & 18.28 & 0.45 & 56.6 \\
+\bottomrule
+\end{tabular}
+\end{table*}

@@ -265,6 +265,9 @@ def load_or_create_model(
 ) -> SAC:
     parameters = deepcopy(config['sac'])
     net_arch = parameters.pop('net_arch')
+    zero_init_actor = bool(parameters.pop('zero_init_actor', False))
+    zero_init_log_std = float(parameters.pop('zero_init_log_std', -2.5))
+    parameters.pop('reward_transform', None)
     # Preserve exact 1:1 Update-To-Data (UTD) ratio across n_envs.
     parameters['train_freq'] = (1, 'step')
     parameters['gradient_steps'] = args.n_envs
@@ -307,7 +310,7 @@ def load_or_create_model(
         del tmp_model, src_buffer
         return model
 
-    return SAC(
+    model = SAC(
         'MlpPolicy',
         vec_env,
         policy_kwargs={'net_arch': net_arch},
@@ -316,6 +319,10 @@ def load_or_create_model(
         verbose=1,
         **parameters,
     )
+    if zero_init_actor:
+        from train import apply_zero_init_actor
+        apply_zero_init_actor(model, log_std_bias=zero_init_log_std)
+    return model
 
 
 def build_vec_env(
@@ -360,7 +367,11 @@ def run_once(args: argparse.Namespace) -> Path:
     cpu_sets = compute_worker_cpu_sets(args.n_envs) if args.pin_numa else None
     action_mode = config['environment'].get('action_mode', 'direct')
     frame_obs_names, obs_names = observation_names_for_config(config['environment'])
-    action_order = ['common', 'diff'] if action_mode == 'common_diff_gated' else ['left', 'right']
+    action_order = (
+        ['speed', 'diff'] if action_mode == 'speed_diff_gated'
+        else ['common', 'diff'] if action_mode == 'common_diff_gated'
+        else ['left', 'right']
+    )
 
     metadata = dict(
         trainer='train_fast_vec.py',
@@ -423,7 +434,10 @@ def run_once(args: argparse.Namespace) -> Path:
             raise ValueError(f'Target {args.steps} is below restored timesteps {completed}')
         print(f'Target: {args.steps}; restored: {completed}; remaining: {args.steps - completed}', flush=True)
 
-        integrated = config.get('reward', {}).get('version') == 'integrated_tracking_vibration_v2'
+        integrated = config.get('reward', {}).get('version') in (
+            'integrated_tracking_vibration_v2',
+            'integrated_tracking_vibration_v3',
+        )
         targets = sorted({
             args.steps,
             *(m for m in MILESTONES if integrated and completed < m <= args.steps),

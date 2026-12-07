@@ -1,0 +1,94 @@
+# Fine-tuning config (Option 2) for Decoupled Body LADRC (wo_yaw=180 + braking release) + SAC v3.
+# Warm-started from train_20261202_030051_330872/checkpoints/step_50000/model.zip via --init-model:
+#   - effort_drive_adrc_decoupled_nyquist.yaml: wc_v=45, wo_v=135, wc_yaw=115, wo_yaw=180 (< Nyquist,
+#     eliminating the goal-stop yaw limit-cycle) + smooth braking release (0.35 -> 0.15 m/s, tau=0.0).
+#   - Identical Reward v3 scale so pretrained critic stays calibrated from update #1.
+#   - Lower learning_rate=1e-4 (3x lower than initial training) + fresh replay buffer (learning_starts=1000
+#     collected using the pretrained policy, not uniform random actions) to prevent Q-value drift.
+#   - Saves immutable milestones at 15,000 and 30,000 fine-tuning steps.
+environment:
+  world: long_hall.sdf
+  worlds:
+    - long_hall.sdf
+    - long_hall_ramp_7cm.sdf
+    - long_hall.sdf
+    - long_hall_pothole_2cm.sdf
+  nav2_params_file: rl_training/config/multi_terrain_075ms/nav2.yaml
+  effort_drive_config: rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_nyquist.yaml
+  goal_x: 11.0
+  goal_y: 0.0
+  max_path_deviation: 0.2
+  residual_limit: 0.25
+  include_remaining: false
+  include_eso_disturbance: false
+  include_body_eso_disturbance: true
+  eso_body_linear_scale: 2.5
+  eso_body_yaw_scale: 2.0
+  include_body_vel_error: true
+  include_base_sat_ratio: true
+  base_torque_limit: 2.0
+  use_filtered_imu_obs: true
+  action_ema_alpha_speed: 0.35
+  action_ema_alpha_diff: 0.75
+  history_steps: 3
+  action_mode: speed_diff_gated
+  min_speed_scale: 0.65
+  diff_residual_limit: 0.25
+  asymmetric_gate:
+    norm: l2
+    roll_scale_deg: 2.0
+    gyro_x_scale_rad_s: 0.45
+    cross_track_scale_m: 0.04
+    delta_dead: 0.35
+    delta_full: 1.0
+    decay: 0.5
+  step_seconds: 0.05
+  max_episode_seconds: 90.0
+  sensor_timeout: 0.75
+  startup_timeout: 60.0
+  startup_progress_timeout: 15.0
+  startup_attempts: 3
+  headless: true
+  synchronous_steps: true
+  reference_path_file: rl_training/config/reference_hall01.json
+reward:
+  version: integrated_tracking_vibration_v3
+  progress: 20.0
+  tracking: 3.5
+  vibration: 1.5
+  cross_track_ref_m: 0.03
+  heading_ref_rad: 0.25
+  ay_ref_m_s2: 1.41715590352671
+  az_ref_m_s2: 1.94973166346566
+  pbrs_ct: 8.0
+  pbrs_gamma: 0.99
+  speed_hold: 6.0
+  clip_penalty: 0.25
+  effort: 0.02
+  smoothness: 0.25
+  time: 0.05
+  success: 30.0
+  failure: -30.0
+sac:
+  learning_rate: 0.0001
+  buffer_size: 100000
+  learning_starts: 1000
+  batch_size: 256
+  gamma: 0.99
+  tau: 0.005
+  train_freq: 1
+  gradient_steps: 1
+  zero_init_actor: false
+  zero_init_log_std: -2.5
+  reward_transform: none
+  milestones:
+    - 15000
+    - 30000
+  net_arch:
+  - 128
+  - 128
+sensor_processing:
+  cutoff_hz: 5.0
+  imu_max_gap_s: 0.03
+  pose_max_gap_s: 0.06
+  imu_period_s: 0.02

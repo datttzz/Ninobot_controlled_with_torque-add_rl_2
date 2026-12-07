@@ -1,0 +1,47 @@
+sac_residual_node:
+  ros__parameters:
+    use_sim_time: false
+
+    # Real-robot physical kinematics (STM32H723 + Xiaomi CyberGear)
+    wheel_radius: 0.060
+    wheel_separation: 0.345
+
+    # Progressive deployment & safety defaults (starts in Shadow Mode)
+    dry_run: true
+    residual_gain_scale: 0.3
+    ctrl_mode: 0  # 0=ADRC+SAC, 1=PURE_ADRC, 2=VELOCITY_PI, 3=ESTOP
+    enable_speed_scale: true
+    allow_teleop_without_plan: true
+
+    # Static mounting rotation R_{base<-imu} in ZYX Euler degrees
+    imu_to_base_rpy_deg: [0.0, 0.0, 0.0]
+    imu_filter_type: "first_order"  # "first_order" (exact training parity) or "butterworth2"
+
+    # Watchdog & physical protection limits
+    sensor_timeout_s: 0.15
+    cmd_vel_timeout_s: 0.50
+    stop_speed_threshold: 0.05
+    max_tilt_deg: 25.0
+
+    # Loop & telemetry rates
+    control_rate_hz: 20.0
+    status_rate_hz: 5.0
+
+    # STM32H723 micro-ROS topic contract
+    motor_fb_topic: "/motor_fb"
+    left_wheel_joint: "left_wheel"
+    right_wheel_joint: "right_wheel"
+    imu_topic: "/imu/data"
+    adrc_state_topic: "/adrc_state"
+    cmd_vel_topic: "/cmd_vel"
+    plan_topic: "/plan"
+    rl_action_topic: "/rl_action"
+    status_topic: "/sac_residual_status"
+    map_frame: "map"
+    base_frame: "base_footprint"
+
+    # Optional Gazebo SIL bridge mode (also publishes /wheel_speed_scale & /wheel_torque_residual)
+    sim_topic_mode: false
+
+    # Empty string auto-resolves to <nino_control share>/config/opt1_100k_actor.npz
+    model_path: ""

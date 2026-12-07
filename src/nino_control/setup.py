@@ -13,7 +13,11 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
-        (os.path.join("share", package_name, "config"), glob("config/*.yaml")),
+        (
+            os.path.join("share", package_name, "config"),
+            glob("config/*.yaml") + glob("config/*.npz"),
+        ),
+        (os.path.join("share", package_name, "launch"), glob("launch/*.py")),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
@@ -26,6 +30,7 @@ setup(
         "console_scripts": [
             "effort_drive = nino_control.effort_drive:main",
             "sensor_monitor = nino_control.sensor_monitor:main",
+            "sac_residual_node = nino_control.sac_residual_node:main",
         ],
     },
 )

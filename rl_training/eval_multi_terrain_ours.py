@@ -121,6 +121,193 @@ SUITES = {
         'title_short': 'PI · PID · LQR · SMC · LADRC (wc30/18) · LADRC+SAC 100K',
         'report_name': 'bao_cao_so_sanh_7_model_3_map.html',
     },
+    'ladrc_decoupled_v3': {
+        'controllers': [
+            ('PID', 'PID', 'baseline', None),
+            ('LQR', 'LQR / LQI', 'baseline', None),
+            ('SMC', 'SMC (ISMC)', 'baseline', None),
+            ('ADRC', 'LADRC/ESO (wc=30)', 'baseline', None),
+            ('LADRC_SAC_100K', 'LADRC+SAC v1 (100K)', 'evaluate', 'rl_training/runs/train_20261201_052330_901467/checkpoints/step_100000/model.zip'),
+            ('DEC_SAC_V3_50K', 'Decoupled ADRC+SAC v3 (50K)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+            ('DEC_SAC_V3_100K', 'Decoupled ADRC+SAC v3 (100K)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_100000/model.zip'),
+        ],
+        'effort_drive_configs': {
+            'PID': 'rl_training/config/multi_terrain_075ms/effort_drive_pid.yaml',
+            'LQR': 'rl_training/config/multi_terrain_075ms/effort_drive_lqr.yaml',
+            'SMC': 'rl_training/config/multi_terrain_075ms/effort_drive_smc.yaml',
+            'ADRC': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc.yaml',
+        },
+        'train_configs': {
+            'LADRC_SAC_100K': 'rl_training/runs/train_20261201_052330_901467/checkpoints/step_100000/config.yaml',
+            'DEC_SAC_V3_50K': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+            'DEC_SAC_V3_100K': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_100000/config.yaml',
+        },
+        'out_dir': ROOT / 'rl_training/runs/eval_ladrc_decoupled_v3_50k_100k_3maps',
+        'title_short': 'PID · LQR · SMC · LADRC · Decoupled ADRC+SAC v3 (50K & 100K)',
+        'report_name': 'bao_cao_so_sanh_ladrc_decoupled_v3_50k_100k_3_map.html',
+    },
+    'ladrc_decoupled_v3_smooth': {
+        'controllers': [
+            ('PID', 'PID', 'baseline', None),
+            ('LQR', 'LQR / LQI', 'baseline', None),
+            ('SMC', 'SMC (ISMC)', 'baseline', None),
+            ('ADRC', 'LADRC/ESO (wc=30)', 'baseline', None),
+            ('DEC_SAC_V3_50K', 'Dec ADRC+SAC v3 50K (raw)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+            ('DEC_SAC_V3_50K_SMOOTH', 'Dec ADRC+SAC v3 50K (Opt1)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+        ],
+        'effort_drive_configs': {
+            'PID': 'rl_training/config/multi_terrain_075ms/effort_drive_pid.yaml',
+            'LQR': 'rl_training/config/multi_terrain_075ms/effort_drive_lqr.yaml',
+            'SMC': 'rl_training/config/multi_terrain_075ms/effort_drive_smc.yaml',
+            'ADRC': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc.yaml',
+            'DEC_SAC_V3_50K_SMOOTH': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_smooth.yaml',
+        },
+        'train_configs': {
+            'DEC_SAC_V3_50K': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+            'DEC_SAC_V3_50K_SMOOTH': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+        },
+        'out_dir': ROOT / 'rl_training/runs/eval_ladrc_decoupled_v3_50k_opt1_smooth_3maps',
+        'title_short': 'PID · LQR · SMC · LADRC · Dec ADRC+SAC v3 50K (Raw vs Opt1)',
+        'report_name': 'bao_cao_so_sanh_50k_opt1_smooth_3_map.html',
+    },
+    'ladrc_decoupled_v3_nyquist': {
+        'controllers': [
+            ('PID', 'PID', 'baseline', None),
+            ('LQR', 'LQR / LQI', 'baseline', None),
+            ('SMC', 'SMC (ISMC)', 'baseline', None),
+            ('ADRC', 'LADRC/ESO (wc=30)', 'baseline', None),
+            ('DEC_SAC_V3_50K', 'Dec ADRC+SAC v3 50K (wo=345)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+            ('DEC_SAC_V3_50K_NYQ', 'Dec ADRC+SAC v3 50K (wo=180)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+        ],
+        'effort_drive_configs': {
+            'PID': 'rl_training/config/multi_terrain_075ms/effort_drive_pid.yaml',
+            'LQR': 'rl_training/config/multi_terrain_075ms/effort_drive_lqr.yaml',
+            'SMC': 'rl_training/config/multi_terrain_075ms/effort_drive_smc.yaml',
+            'ADRC': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc.yaml',
+            'DEC_SAC_V3_50K_NYQ': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_nyquist.yaml',
+        },
+        'train_configs': {
+            'DEC_SAC_V3_50K': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+            'DEC_SAC_V3_50K_NYQ': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+        },
+        'out_dir': ROOT / 'rl_training/runs/eval_ladrc_decoupled_v3_50k_wo180_3maps',
+        'title_short': 'PID · LQR · SMC · LADRC · Dec ADRC+SAC v3 50K (wo=345 vs wo=180)',
+        'report_name': 'bao_cao_so_sanh_50k_wo180_3_map.html',
+    },
+    'ladrc_decoupled_v3_release': {
+        'controllers': [
+            ('PID', 'PID', 'baseline', None),
+            ('LQR', 'LQR / LQI', 'baseline', None),
+            ('SMC', 'SMC (ISMC)', 'baseline', None),
+            ('ADRC', 'LADRC/ESO (wc=30)', 'baseline', None),
+            ('DEC_SAC_V3_50K', 'Dec ADRC+SAC v3 50K (raw)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+            ('DEC_SAC_V3_50K_REL', 'Dec ADRC+SAC v3 50K (Rel)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+        ],
+        'effort_drive_configs': {
+            'PID': 'rl_training/config/multi_terrain_075ms/effort_drive_pid.yaml',
+            'LQR': 'rl_training/config/multi_terrain_075ms/effort_drive_lqr.yaml',
+            'SMC': 'rl_training/config/multi_terrain_075ms/effort_drive_smc.yaml',
+            'ADRC': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc.yaml',
+            'DEC_SAC_V3_50K_REL': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_release.yaml',
+        },
+        'train_configs': {
+            'DEC_SAC_V3_50K': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+            'DEC_SAC_V3_50K_REL': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+        },
+        'out_dir': ROOT / 'rl_training/runs/eval_ladrc_decoupled_v3_50k_release_3maps',
+        'title_short': 'PID · LQR · SMC · LADRC · Dec ADRC+SAC v3 50K (Braking Release)',
+        'report_name': 'bao_cao_so_sanh_50k_release_3_map.html',
+    },
+    'ladrc_decoupled_v3_damped': {
+        'controllers': [
+            ('PID', 'PID', 'baseline', None),
+            ('LQR', 'LQR / LQI', 'baseline', None),
+            ('SMC', 'SMC (ISMC)', 'baseline', None),
+            ('ADRC', 'LADRC/ESO (wc=30)', 'baseline', None),
+            ('DEC_SAC_V3_50K', 'Dec ADRC+SAC v3 50K (wo=345)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+            ('DEC_SAC_V3_50K_NYQ', 'Dec ADRC+SAC v3 50K (wc115/wo180)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+            ('DEC_SAC_V3_50K_DAMPED', 'Dec ADRC+SAC v3 50K (wc80/wo160)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+        ],
+        'effort_drive_configs': {
+            'PID': 'rl_training/config/multi_terrain_075ms/effort_drive_pid.yaml',
+            'LQR': 'rl_training/config/multi_terrain_075ms/effort_drive_lqr.yaml',
+            'SMC': 'rl_training/config/multi_terrain_075ms/effort_drive_smc.yaml',
+            'ADRC': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc.yaml',
+            'DEC_SAC_V3_50K_NYQ': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_nyquist.yaml',
+            'DEC_SAC_V3_50K_DAMPED': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_damped.yaml',
+        },
+        'train_configs': {
+            'DEC_SAC_V3_50K': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+            'DEC_SAC_V3_50K_NYQ': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+            'DEC_SAC_V3_50K_DAMPED': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+        },
+        'out_dir': ROOT / 'rl_training/runs/eval_ladrc_decoupled_v3_50k_wc80_wo160_3maps',
+        'title_short': 'PID · LQR · SMC · LADRC · Dec ADRC+SAC v3 50K (wo345 vs wo180 vs wc80/wo160)',
+        'report_name': 'bao_cao_so_sanh_50k_wc80_wo160_3_map.html',
+    },
+    'ladrc_decoupled_v3_ft_wo180': {
+        'controllers': [
+            ('PID', 'PID', 'baseline', None),
+            ('LQR', 'LQR / LQI', 'baseline', None),
+            ('SMC', 'SMC (ISMC)', 'baseline', None),
+            ('ADRC', 'LADRC/ESO (wc=30)', 'baseline', None),
+            ('DEC_SAC_V3_50K', 'Dec ADRC+SAC v3 50K (wo=345)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+            ('DEC_SAC_V3_50K_NYQ', 'Dec ADRC+SAC v3 50K (wo=180 pre-FT)', 'evaluate', 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/model.zip'),
+            ('DEC_SAC_V3_FT15K', 'Dec ADRC+SAC v3 FT 15K (wo=180)', 'evaluate', 'rl_training/runs/train_20261202_184500_786198/checkpoints/step_15000/model.zip'),
+            ('DEC_SAC_V3_FT30K', 'Dec ADRC+SAC v3 FT 30K (wo=180)', 'evaluate', 'rl_training/runs/train_20261202_184500_786198/checkpoints/step_30000/model.zip'),
+        ],
+        'effort_drive_configs': {
+            'PID': 'rl_training/config/multi_terrain_075ms/effort_drive_pid.yaml',
+            'LQR': 'rl_training/config/multi_terrain_075ms/effort_drive_lqr.yaml',
+            'SMC': 'rl_training/config/multi_terrain_075ms/effort_drive_smc.yaml',
+            'ADRC': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc.yaml',
+            'DEC_SAC_V3_50K_NYQ': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_nyquist.yaml',
+            'DEC_SAC_V3_FT15K': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_nyquist.yaml',
+            'DEC_SAC_V3_FT30K': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_nyquist.yaml',
+        },
+        'train_configs': {
+            'DEC_SAC_V3_50K': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+            'DEC_SAC_V3_50K_NYQ': 'rl_training/runs/train_20261202_030051_330872/checkpoints/step_50000/config.yaml',
+            'DEC_SAC_V3_FT15K': 'rl_training/runs/train_20261202_184500_786198/checkpoints/step_15000/config.yaml',
+            'DEC_SAC_V3_FT30K': 'rl_training/runs/train_20261202_184500_786198/checkpoints/step_30000/config.yaml',
+        },
+        'out_dir': ROOT / 'rl_training/runs/eval_ladrc_decoupled_v3_ft_wo180_3maps',
+        'title_short': 'PID · LQR · SMC · LADRC · Dec ADRC+SAC v3 (50K vs FT-15K vs FT-30K)',
+        'report_name': 'bao_cao_so_sanh_ft_wo180_15k_30k_3_map.html',
+    },
+    'ladrc_decoupled_v3_opt1_wc100b115': {
+        'controllers': [
+            ('PID', 'PID', 'baseline', None),
+            ('LQR', 'LQR / LQI', 'baseline', None),
+            ('SMC', 'SMC (ISMC)', 'baseline', None),
+            ('ADRC', 'LADRC/ESO (wc=30)', 'baseline', None),
+            ('PURE_B115', 'Pure wc100/wo240 b1.15', 'baseline', None),
+            ('OPT1_30K', 'Opt1 SAC v3 30K (b1.15)', 'evaluate', 'rl_training/runs/train_20261203_083201_392932/checkpoints/step_30000/model.zip'),
+            ('OPT1_50K', 'Opt1 SAC v3 50K (b1.15)', 'evaluate', 'rl_training/runs/train_20261203_083201_392932/checkpoints/step_50000/model.zip'),
+            ('OPT1_70K', 'Opt1 SAC v3 70K (b1.15)', 'evaluate', 'rl_training/runs/train_20261203_143220_366276/checkpoints/step_70000/model.zip'),
+            ('OPT1_100K', 'Opt1 SAC v3 100K (b1.15)', 'evaluate', 'rl_training/runs/train_20261203_181748_612956/checkpoints/step_100000/model.zip'),
+        ],
+        'effort_drive_configs': {
+            'PID': 'rl_training/config/multi_terrain_075ms/effort_drive_pid.yaml',
+            'LQR': 'rl_training/config/multi_terrain_075ms/effort_drive_lqr.yaml',
+            'SMC': 'rl_training/config/multi_terrain_075ms/effort_drive_smc.yaml',
+            'ADRC': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc.yaml',
+            'PURE_B115': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_wc100_wo240_b115.yaml',
+            'OPT1_30K': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_wc100_wo240_b115.yaml',
+            'OPT1_50K': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_wc100_wo240_b115.yaml',
+            'OPT1_70K': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_wc100_wo240_b115.yaml',
+            'OPT1_100K': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled_wc100_wo240_b115.yaml',
+        },
+        'train_configs': {
+            'OPT1_30K': 'rl_training/runs/train_20261203_083201_392932/checkpoints/step_30000/config.yaml',
+            'OPT1_50K': 'rl_training/runs/train_20261203_083201_392932/checkpoints/step_50000/config.yaml',
+            'OPT1_70K': 'rl_training/runs/train_20261203_143220_366276/checkpoints/step_70000/config.yaml',
+            'OPT1_100K': 'rl_training/runs/train_20261203_181748_612956/checkpoints/step_100000/config.yaml',
+        },
+        'out_dir': ROOT / 'rl_training/runs/eval_ladrc_decoupled_v3_opt1_wc100b115_3maps',
+        'title_short': 'PID · LQR · SMC · LADRC · Pure b1.15 · Opt1 SAC v3 (30K / 50K / 70K / 100K)',
+        'report_name': 'bao_cao_so_sanh_opt1_wc100b115_30k_50k_70k_100k_3_map.html',
+    },
 }
 
 CONTROLLERS = SUITES['50k_100k']['controllers']
@@ -132,7 +319,20 @@ COLORS = {
     'SMC': '#e11d48',
     'ADRC': '#d97706',
     'ADRC_BS': '#f59e0b',
-    'LADRC_SAC_100K': '#10b981',
+    'PURE_B115': '#475569',
+    'OPT1_30K': '#14b8a6',
+    'OPT1_50K': '#0d9488',
+    'OPT1_70K': '#059669',
+    'OPT1_100K': '#15803d',
+    'LADRC_SAC_100K': '#8b5cf6',
+    'DEC_SAC_V3_50K': '#0d9488',
+    'DEC_SAC_V3_50K_SMOOTH': '#15803d',
+    'DEC_SAC_V3_50K_NYQ': '#059669',
+    'DEC_SAC_V3_50K_REL': '#047857',
+    'DEC_SAC_V3_50K_DAMPED': '#10b981',
+    'DEC_SAC_V3_FT15K': '#0284c7',
+    'DEC_SAC_V3_FT30K': '#15803d',
+    'DEC_SAC_V3_100K': '#16a34a',
     'SAC_50K': '#d97706',
     'SAC_70K': '#7c3aed',
     'SAC_100K': '#059669',
@@ -217,7 +417,7 @@ def run_cell(map_key, map_yaml, world_sdf, ctrl_key, mode, model_rel, out_dir, e
 def analyze_episode(steps_path: Path, cfg_reward: dict, map_key: str, ctrl_key: str):
     rows = [json.loads(line) for line in steps_path.open(encoding='utf-8')]
     last = rows[-1]
-    seed = int(rows[0].get('seed_label', 0))
+    seed = int(rows[0].get('seed_label') or 0)
 
     # Pose ZOH samples
     pe, ph, pw = [], [], []
@@ -234,14 +434,16 @@ def analyze_episode(steps_path: Path, cfg_reward: dict, map_key: str, ctrl_key: 
                 ph.append(s['values'][1])
                 pw.append(dt)
 
-    # IMU ZOH samples (filtered 5 Hz)
+    # IMU ZOH samples (filtered 5 Hz) + vertical jerk d(az)/dt
     ay_list, az_list, roll_g, pitch_g, iw = [], [], [], [], []
+    imu_by_stamp = {}
     vib_ay_loss = vib_az_loss = 0.0
     for row in rows:
         w = row['sensor_windows']['imu']
         samples = [w['left_sample'], *w['samples']]
         s0, s1 = w['start_sim_s'], w['end_sim_s']
         for i, s in enumerate(samples):
+            imu_by_stamp[float(s['stamp_s'])] = float(s['filtered'][2])
             t0 = max(s['stamp_s'], s0)
             t1 = min(samples[i + 1]['stamp_s'], s1) if i + 1 < len(samples) else s1
             dt = max(0.0, t1 - t0)
@@ -254,6 +456,14 @@ def analyze_episode(steps_path: Path, cfg_reward: dict, map_key: str, ctrl_key: 
                 iw.append(dt)
                 vib_ay_loss += 0.5 * cfg_reward['vibration'] * dt * (ay / cfg_reward['ay_ref_m_s2']) ** 2
                 vib_az_loss += 0.5 * cfg_reward['vibration'] * dt * (az / cfg_reward['az_ref_m_s2']) ** 2
+
+    imu_stamps = sorted(imu_by_stamp)
+    jerk_vals, jerk_w = [], []
+    for t0, t1 in zip(imu_stamps[:-1], imu_stamps[1:]):
+        dt_j = t1 - t0
+        if 1e-4 < dt_j <= 0.10:
+            jerk_vals.append((imu_by_stamp[t1] - imu_by_stamp[t0]) / dt_j)
+            jerk_w.append(dt_j)
 
     # Control timing samples (50 Hz)
     ctrl_map = {}
@@ -269,6 +479,9 @@ def analyze_episode(steps_path: Path, cfg_reward: dict, map_key: str, ctrl_key: 
     res_r = np.array([ctrl_map[t]['residual_accepted_before_slew'][1] for t in ct])
     fin_l = np.array([ctrl_map[t]['final_torque_command'][0] for t in ct])
     fin_r = np.array([ctrl_map[t]['final_torque_command'][1] for t in ct])
+    torque_sq_pair = 0.5 * (fin_l ** 2 + fin_r ** 2)
+    torque_rms_nm = float(np.sqrt(np.average(torque_sq_pair, weights=cw))) if len(ct) > 0 and cw.sum() > 0 else float('nan')
+    torque_l2_energy = float(np.sum((fin_l ** 2 + fin_r ** 2) * cw)) if len(ct) > 0 else float('nan')
     speed = RADIUS * 0.5 * np.array([ctrl_map[t]['wheel_velocity'][0] + ctrl_map[t]['wheel_velocity'][1] for t in ct])
     slew_any = np.array([any(ctrl_map[t]['slew_limited']) for t in ct], dtype=float)
     sat_any = np.array([any(ctrl_map[t]['saturated']) for t in ct], dtype=float)
@@ -277,12 +490,37 @@ def analyze_episode(steps_path: Path, cfg_reward: dict, map_key: str, ctrl_key: 
     sign_flips = int(np.sum((cmd_res[1:, :] * cmd_res[:-1, :]) < -1e-6)) if len(cmd_res) > 1 else 0
 
     gates = np.array([float(r.get('asymmetric_gate_applied', r.get('asymmetric_gate', 0.0))) for r in rows])
+    speed_scales = np.array([float(r.get('commanded_speed_scale', 1.0)) for r in rows])
 
     rt = Counter()
     for r in rows:
         for k, v in r['reward_terms'].items():
             rt[k] += float(v)
     total_reward = sum(rt.values())
+
+    # Apples-to-apples benchmark reward using shared v2 formula from sac.yaml
+    if rows[0].get('reward_version') == 'integrated_tracking_vibration_v2':
+        reward_v2 = total_reward
+    else:
+        reward_v2 = float(rt['terminal'])
+        prev_act = np.zeros(2, dtype=float)
+        for r in rows:
+            ri = r['reward_integrals']
+            dt_r = float(ri['covered_s'])
+            pose_sq = ri['pose_squared_s']
+            imu_sq = ri['imu_squared_s']
+            act = np.asarray(r.get('action', [0.0, 0.0]), dtype=float)
+            reward_v2 += float(r['reward_terms'].get('progress', 0.0))
+            reward_v2 -= 0.5 * cfg_reward['tracking'] * float(pose_sq[0]) / (cfg_reward['cross_track_ref_m'] ** 2)
+            reward_v2 -= 0.5 * cfg_reward['tracking'] * float(pose_sq[1]) / (cfg_reward['heading_ref_rad'] ** 2)
+            reward_v2 -= 0.5 * cfg_reward['vibration'] * (
+                float(imu_sq[1]) / (cfg_reward['ay_ref_m_s2'] ** 2)
+                + float(imu_sq[2]) / (cfg_reward['az_ref_m_s2'] ** 2)
+            )
+            reward_v2 -= cfg_reward['effort'] * float(np.dot(act, act)) * dt_r
+            reward_v2 -= cfg_reward['smoothness'] * float(np.sum((act - prev_act) ** 2))
+            reward_v2 -= cfg_reward['time'] * dt_r
+            prev_act = act
 
     pe_arr = np.array(pe)
     ay_arr = np.array(ay_list)
@@ -298,7 +536,9 @@ def analyze_episode(steps_path: Path, cfg_reward: dict, map_key: str, ctrl_key: 
         steps=len(rows),
         duration_s=float(last['simulation_time']),
         avg_speed_m_s=float(np.average(np.abs(speed), weights=cw)),
+        speed_scale_mean=float(speed_scales.mean()),
         reward=total_reward,
+        reward_v2=reward_v2,
         reward_progress=rt['progress'],
         reward_cross_track=rt['cross_track'],
         reward_heading=rt['heading'],
@@ -318,11 +558,14 @@ def analyze_episode(steps_path: Path, cfg_reward: dict, map_key: str, ctrl_key: 
         ay_peak=float(np.max(np.abs(ay_arr))),
         az_rms=weighted_rms(az_arr, iw),
         az_peak=float(np.max(np.abs(az_arr))),
+        jerk_rms=weighted_rms(jerk_vals, jerk_w),
         roll_rate_rms=weighted_rms(roll_g, iw),
         pitch_rate_rms=weighted_rms(pitch_g, iw),
         res_common_rms_nm=weighted_rms(0.5 * (res_l + res_r), cw),
         res_diff_rms_nm=weighted_rms(res_r - res_l, cw),
         final_diff_rms_nm=weighted_rms(fin_r - fin_l, cw),
+        torque_rms_nm=torque_rms_nm,
+        torque_l2_energy=torque_l2_energy,
         slew_pct=100.0 * float(np.average(slew_any, weights=cw)),
         sat_pct=100.0 * float(np.average(sat_any, weights=cw)),
         gate_mean=float(gates.mean()),
@@ -360,10 +603,10 @@ def build_report(out_dir: Path, manifest: dict, suite_cfg: dict):
         writer.writerows(episodes_all)
 
     metric_keys = [
-        'mission_pass_pct', 'nav_success_pct', 'reward', 'amcl_rmse_cm', 'amcl_p95_cm',
-        'amcl_max_cm', 'heading_rmse_deg', 'ay_rms', 'ay_peak', 'az_rms', 'az_peak',
+        'mission_pass_pct', 'nav_success_pct', 'reward', 'reward_v2', 'amcl_rmse_cm', 'amcl_p95_cm',
+        'amcl_max_cm', 'heading_rmse_deg', 'ay_rms', 'ay_peak', 'az_rms', 'az_peak', 'jerk_rms',
         'vib_ay_loss', 'vib_az_loss', 'roll_rate_rms', 'pitch_rate_rms', 'duration_s',
-        'avg_speed_m_s', 'res_common_rms_nm', 'res_diff_rms_nm', 'final_diff_rms_nm',
+        'avg_speed_m_s', 'speed_scale_mean', 'res_common_rms_nm', 'res_diff_rms_nm', 'final_diff_rms_nm',
         'slew_pct', 'sat_pct', 'gate_mean', 'gate_open_pct', 'action_sign_flips',
         'reward_progress', 'reward_cross_track', 'reward_heading', 'reward_vibration',
         'reward_effort', 'reward_smoothness', 'reward_time', 'reward_terminal',
@@ -412,22 +655,22 @@ def build_report(out_dir: Path, manifest: dict, suite_cfg: dict):
     print('\n==================== SUMMARY BY MAP (mean across 5 seeds) ====================')
     for map_key, map_label, _, _ in MAPS:
         print(f'\n--- {map_label} ---')
-        print(f"{'Group':<14} {'Pass%':>6} {'Reward':>8} {'RMSE cm':>8} {'Max cm':>8} {'Ay RMS':>7} {'Az RMS':>7} {'Slew%':>6} {'Gate%':>6} {'Flips':>6}")
+        print(f"{'Group':<28} {'Pass%':>6} {'RewV2':>8} {'RMSE cm':>8} {'Max cm':>8} {'Ay RMS':>7} {'Az RMS':>7} {'Jerk':>7} {'Slew%':>6} {'SpSc':>5}")
         for ctrl_key, ctrl_label, _, _ in controllers:
             s = summary['by_map'][map_key][ctrl_key]
-            print(f"{ctrl_label:<14} {s['mission_pass_pct']['mean']:6.0f} {s['reward']['mean']:8.2f} "
+            print(f"{ctrl_label:<28} {s['mission_pass_pct']['mean']:6.0f} {s['reward_v2']['mean']:8.2f} "
                   f"{s['amcl_rmse_cm']['mean']:8.2f} {s['amcl_max_cm']['mean']:8.2f} "
-                  f"{s['ay_rms']['mean']:7.2f} {s['az_rms']['mean']:7.2f} "
-                  f"{s['slew_pct']['mean']:6.1f} {s['gate_open_pct']['mean']:6.1f} {s['action_sign_flips']['mean']:6.1f}")
+                  f"{s['ay_rms']['mean']:7.2f} {s['az_rms']['mean']:7.2f} {s['jerk_rms']['mean']:7.1f} "
+                  f"{s['slew_pct']['mean']:6.1f} {s['speed_scale_mean']['mean']:5.2f}")
 
     print('\n--- OVERALL ACROSS ALL 3 MAPS (15 episodes / group) ---')
-    print(f"{'Group':<14} {'Pass%':>6} {'Reward':>8} {'RMSE cm':>8} {'Max cm':>8} {'Ay RMS':>7} {'Az RMS':>7} {'Slew%':>6} {'Flips':>6}")
+    print(f"{'Group':<28} {'Pass%':>6} {'RewV2':>8} {'RMSE cm':>8} {'Max cm':>8} {'Ay RMS':>7} {'Az RMS':>7} {'Jerk':>7} {'Slew%':>6} {'SpSc':>5}")
     for ctrl_key, ctrl_label, _, _ in controllers:
         s = summary['overall'][ctrl_key]
-        print(f"{ctrl_label:<14} {s['mission_pass_pct']['mean']:6.1f} {s['reward']['mean']:8.2f} "
+        print(f"{ctrl_label:<28} {s['mission_pass_pct']['mean']:6.1f} {s['reward_v2']['mean']:8.2f} "
               f"{s['amcl_rmse_cm']['mean']:8.2f} {s['amcl_max_cm']['mean']:8.2f} "
-              f"{s['ay_rms']['mean']:7.2f} {s['az_rms']['mean']:7.2f} "
-              f"{s['slew_pct']['mean']:6.1f} {s['action_sign_flips']['mean']:6.1f}")
+              f"{s['ay_rms']['mean']:7.2f} {s['az_rms']['mean']:7.2f} {s['jerk_rms']['mean']:7.1f} "
+              f"{s['slew_pct']['mean']:6.1f} {s['speed_scale_mean']['mean']:5.2f}")
 
     # Generate SVG Charts (2x2 grid: Mission Pass %, Cross-track RMSE, RMS Ay, RMS Az + Gate chart)
     plt.rcParams.update({'font.family': 'DejaVu Sans', 'svg.fonttype': 'none',
@@ -463,7 +706,8 @@ def build_report(out_dir: Path, manifest: dict, suite_cfg: dict):
     # Build HTML tables per map + overall + per-episode collapsible details
     table_metrics = [
         ('Tỷ lệ đạt nhiệm vụ (%)', 'mission_pass_pct', 1, False),
-        ('Reward tổng (điểm)', 'reward', 2, True),
+        ('Reward chuẩn v2 (công bằng)', 'reward_v2', 2, True),
+        ('Reward gốc của mô hình', 'reward', 2, True),
         ('RMSE lệch ngang (cm)', 'amcl_rmse_cm', 2, True),
         ('P95 lệch ngang (cm)', 'amcl_p95_cm', 2, True),
         ('Max lệch ngang TB 5 lượt (cm)', 'amcl_max_cm', 2, True),
@@ -472,12 +716,16 @@ def build_report(out_dir: Path, manifest: dict, suite_cfg: dict):
         ('Đỉnh |Ay| TB (m/s²)', 'ay_peak', 2, True),
         ('RMS Az đứng (m/s²)', 'az_rms', 2, True),
         ('Đỉnh |Az| TB (m/s²)', 'az_peak', 2, True),
+        ('RMS Jerk đứng (m/s³)', 'jerk_rms', 1, True),
         ('Phạt rung Ay (điểm)', 'vib_ay_loss', 2, True),
         ('Phạt rung Az (điểm)', 'vib_az_loss', 2, True),
         ('Thời gian hoàn thành (s)', 'duration_s', 2, True),
+        ('Tốc độ TB (m/s)', 'avg_speed_m_s', 3, True),
+        ('Hệ số tốc độ speed_scale TB', 'speed_scale_mean', 3, True),
         ('RMS bù chung (L+R)/2 (N·m)', 'res_common_rms_nm', 3, False),
         ('RMS bù vi sai R−L (N·m)', 'res_diff_rms_nm', 3, False),
         ('Chạm slew limit (%)', 'slew_pct', 2, True),
+        ('Chạm bão hòa 2 N·m (%)', 'sat_pct', 2, True),
         ('Tỷ lệ mở cổng IMU g > 0,1 (%)', 'gate_open_pct', 1, False),
         ('Số lần đảo dấu action / lượt', 'action_sign_flips', 1, False),
     ]

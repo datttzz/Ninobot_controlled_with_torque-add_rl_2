@@ -66,7 +66,9 @@ def generate_launch_description():
     world = PathJoinSubstitution(
         [package_share, "worlds", LaunchConfiguration("world")]
     )
-    xacro_file = PathJoinSubstitution([package_share, "urdf", "nino.urdf.xacro"])
+    xacro_file = PathJoinSubstitution(
+        [package_share, "urdf", LaunchConfiguration("urdf_file")]
+    )
     effort_drive_config = LaunchConfiguration('effort_drive_config')
     rviz_config = PathJoinSubstitution([package_share, "rviz", "sensors.rviz"])
     bridge_config = PathJoinSubstitution([package_share, "config", "bridge.yaml"])
@@ -190,6 +192,11 @@ def generate_launch_description():
             "world_name",
             default_value="long_hall",
             description="SDF world name used by the entity spawn service",
+        ),
+        DeclareLaunchArgument(
+            "urdf_file",
+            default_value="nino.urdf.xacro",
+            description="URDF/xacro filename in nino_description/urdf or absolute path",
         ),
         DeclareLaunchArgument(
             "max_wheel_torque",

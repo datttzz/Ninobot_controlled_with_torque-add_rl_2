@@ -96,6 +96,28 @@ def decode_gated_residual(action, gate, common_limit, diff_limit, total_limit):
     return np.array([left, right], dtype=np.float64), common, diff
 
 
+def decode_speed_diff_residual(action, gate, min_speed_scale, diff_limit, total_limit):
+    """Map [a_speed, a_diff] in [-1, 1]^2 to bounded [-diff, +diff] (N.m) and speed_scale in [min_speed_scale, 1.0].
+
+    Safe zero-init mapping: a_speed >= 0 maps to speed_scale = 1.0 so a zero-initialized
+    actor starts identically at the underlying DecoupledBodyADRC baseline.
+    """
+    min_sc = float(min_speed_scale)
+    d_lim = float(diff_limit)
+    t_lim = float(total_limit)
+    if (not isfinite(min_sc) or not 0.0 < min_sc <= 1.0
+            or not isfinite(d_lim) or d_lim < 0.0
+            or not isfinite(t_lim) or t_lim <= 0.0):
+        raise ValueError('Invalid decode_speed_diff_residual limits')
+    a = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
+    g = float(np.clip(gate, 0.0, 1.0))
+    speed_scale = float(np.clip(1.0 - max(0.0, -float(a[0])) * (1.0 - min_sc), min_sc, 1.0))
+    diff = g * float(a[1]) * d_lim
+    left = float(np.clip(-diff, -t_lim, t_lim))
+    right = float(np.clip(diff, -t_lim, t_lim))
+    return np.array([left, right], dtype=np.float64), speed_scale, diff
+
+
 class ObservationHistory:
     """Idempotent fixed-length frame stack for short-horizon dynamics (e.g. casters).
 
@@ -285,8 +307,12 @@ def imu_features(acceleration, quaternion):
 
 
 def calculate_reward(previous_progress, progress, cross_track, heading, acceleration,
-                     action, previous_action, dt, outcome, weights, *, integrals=None):
-    if weights.get('version') == 'integrated_tracking_vibration_v2':
+                     action, previous_action, dt, outcome, weights, *, integrals=None,
+                     previous_cross_track=None, gate=0.0, speed_scale=1.0, clip_norm=0.0):
+    version = weights.get('version')
+    if version in ('integrated_tracking_vibration_v2', 'integrated_tracking_vibration_v3'):
+        if not isfinite(dt) or dt <= 0.0:
+            raise SensorWindowError('Reward requires finite positive dt')
         if integrals is None or abs(integrals['covered_s']-dt)>1e-8:
             raise SensorWindowError('Reward requires full source-time interval integrals')
         pose = np.asarray(integrals['pose_squared_s'], dtype=float)
@@ -294,19 +320,43 @@ def calculate_reward(previous_progress, progress, cross_track, heading, accelera
         if (pose.shape != (2,) or imu.shape != (3,) or not np.isfinite(np.r_[pose,imu]).all()
                 or np.any(np.r_[pose,imu]<0)):
             raise SensorWindowError('Invalid reward integrals')
+        if version == 'integrated_tracking_vibration_v2':
+            terms = {
+                'progress': weights['progress']*float(np.clip(progress-previous_progress,-.25,.25)),
+                'cross_track': -.5*weights['tracking']*float(pose[0])/weights['cross_track_ref_m']**2,
+                'heading': -.5*weights['tracking']*float(pose[1])/weights['heading_ref_rad']**2,
+                'vibration': -.5*weights['vibration']*float(
+                    imu[1]/weights['ay_ref_m_s2']**2+imu[2]/weights['az_ref_m_s2']**2),
+                'effort': -weights['effort']*float(np.dot(action,action))*dt,
+                'smoothness': -weights['smoothness']*float(np.sum((action-previous_action)**2)),
+                'time': -weights['time']*dt,
+                'terminal': weights['success'] if outcome=='SUCCEEDED' else weights['failure'] if outcome else 0.,
+            }
+            return sum(terms.values()), terms
+        vib_norm = (
+            (float(imu[1]) / dt) / (weights['ay_ref_m_s2'] ** 2)
+            + (float(imu[2]) / dt) / (weights['az_ref_m_s2'] ** 2)
+        )
+        prev_ct = float(cross_track) if previous_cross_track is None else float(previous_cross_track)
+        pbrs_gamma = float(weights.get('pbrs_gamma', 0.99))
+        g = float(np.clip(gate, 0.0, 1.0))
+        sc = float(np.clip(speed_scale, 0.0, 1.0))
+        cn = max(0.0, float(clip_norm)) if isfinite(float(clip_norm)) else 0.0
         terms = {
             'progress': weights['progress']*float(np.clip(progress-previous_progress,-.25,.25)),
             'cross_track': -.5*weights['tracking']*float(pose[0])/weights['cross_track_ref_m']**2,
             'heading': -.5*weights['tracking']*float(pose[1])/weights['heading_ref_rad']**2,
-            'vibration': -.5*weights['vibration']*float(
-                imu[1]/weights['ay_ref_m_s2']**2+imu[2]/weights['az_ref_m_s2']**2),
+            'vibration': -weights['vibration']*log1p(max(0.0, vib_norm))*dt,
+            'pbrs_ct': float(weights.get('pbrs_ct', 0.0))*(pbrs_gamma*abs(prev_ct)-abs(float(cross_track))),
+            'speed_hold': -float(weights.get('speed_hold', 0.0))*(1.0-g)*((1.0-sc)**2)*dt,
+            'clip_penalty': -float(weights.get('clip_penalty', 0.0))*cn*dt,
             'effort': -weights['effort']*float(np.dot(action,action))*dt,
             'smoothness': -weights['smoothness']*float(np.sum((action-previous_action)**2)),
             'time': -weights['time']*dt,
             'terminal': weights['success'] if outcome=='SUCCEEDED' else weights['failure'] if outcome else 0.,
         }
         return sum(terms.values()), terms
-    if weights.get('version') not in (None, 'legacy_v1'):
+    if version not in (None, 'legacy_v1'):
         raise ValueError('Unknown reward version')
     terms = {
         'progress': weights['progress']*float(np.clip(progress-previous_progress, -0.25, 0.25)),

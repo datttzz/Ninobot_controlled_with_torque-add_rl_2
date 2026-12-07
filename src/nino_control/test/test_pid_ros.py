@@ -185,3 +185,156 @@ def test_smc_and_lqr_modes_produce_valid_torques_and_enforce_exclusivity():
             EffortDrive()
     finally:
         rclpy.shutdown()
+
+
+def test_decoupled_adrc_mode_and_speed_scale_topic_in_effort_drive():
+    import json
+    from time import monotonic
+    from types import SimpleNamespace
+    import pytest
+    from std_msgs.msg import Float64, String
+
+    rclpy.init(
+        args=[
+            '--ros-args',
+            '-p', 'adrc_decoupled_enabled:=true',
+            '-p', 'enable_residual:=true',
+            '-p', 'residual_timeout:=0.2',
+        ],
+        domain_id=85,
+    )
+    node = EffortDrive()
+    try:
+        assert node.adrc_decoupled_enabled is True
+        assert node.adrc_decoupled is not None
+        statuses = []
+        node.diagnostics_publisher = SimpleNamespace(
+            publish=lambda msg: statuses.append(json.loads(msg.data))
+        )
+        node.max_effort_rate = 1e6
+        node.max_wheel_acceleration = 1e6
+
+        # Before FOLLOWING, speed scale commands must be ignored (defaults to 1.0).
+        node._speed_scale_callback(Float64(data=0.70))
+        assert node.speed_scale_received is None
+        assert node.speed_scale_command == 1.0
+
+        # Enter FOLLOWING and verify clamping to [0.65, 1.0].
+        node._episode_callback(String(data=json.dumps({'state': 'FOLLOWING'})))
+        node._speed_scale_callback(Float64(data=0.20))
+        assert node.speed_scale_command == pytest.approx(0.65)
+        node._speed_scale_callback(Float64(data=1.40))
+        assert node.speed_scale_command == pytest.approx(1.0)
+        node._speed_scale_callback(Float64(data=0.80))
+        assert node.speed_scale_command == pytest.approx(0.80)
+
+        cmd = Twist()
+        cmd.linear.x = 0.75
+        node._cmd_vel_callback(cmd)
+        for _ in range(15):
+            msg = JointState(name=[node.left_joint, node.right_joint], velocity=[0.0, 0.0])
+            msg.header.stamp = node.get_clock().now().to_msg()
+            node._joint_state_callback(msg)
+            node.last_control_ns = node.get_clock().now().nanoseconds - 10000000
+            node.last_torque_status_publish_ns = 0
+            node._control_update()
+
+        # Scaled linear speed 0.75 * 0.80 = 0.60 m/s -> target wheel speed = 0.60 / 0.0625 = 9.6 rad/s.
+        assert node.target_velocity[0] == pytest.approx(0.60 / node.wheel_radius, rel=1e-6)
+        assert node.target_velocity[1] == pytest.approx(0.60 / node.wheel_radius, rel=1e-6)
+        assert statuses and statuses[-1]['adrc_decoupled_enabled'] is True
+        assert statuses[-1]['speed_scale_applied'] == pytest.approx(0.80)
+        assert statuses[-1]['adrc_body_disturbance_torque'][0] < -0.1
+
+        # Watchdog expiry must restore nominal speed_scale = 1.0.
+        node.speed_scale_received = monotonic() - 1.0
+        msg = JointState(name=[node.left_joint, node.right_joint], velocity=[0.0, 0.0])
+        msg.header.stamp = node.get_clock().now().to_msg()
+        node._joint_state_callback(msg)
+        node.last_control_ns = node.get_clock().now().nanoseconds - 10000000
+        node.last_torque_status_publish_ns = 0
+        node._control_update()
+        assert node.target_velocity[0] == pytest.approx(0.75 / node.wheel_radius, rel=1e-6)
+        assert statuses[-1]['speed_scale_applied'] == pytest.approx(1.0)
+
+        # Stop command must reset DecoupledBodyADRC and clear speed scale.
+        node._cmd_vel_callback(Twist())
+        assert not node.adrc_decoupled.initialized
+        assert node.adrc_decoupled.z2_v == 0.0 and node.adrc_decoupled.z2_omega == 0.0
+        assert node.speed_scale_received is None
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+    rclpy.init(
+        args=['--ros-args', '-p', 'adrc_enabled:=true', '-p', 'adrc_decoupled_enabled:=true'],
+        domain_id=85,
+    )
+    try:
+        with pytest.raises(ValueError, match='At most one'):
+            EffortDrive()
+    finally:
+        rclpy.shutdown()
+
+
+def test_speed_scale_smoothing_and_low_speed_braking_release():
+    import json
+    from types import SimpleNamespace
+    import pytest
+    from std_msgs.msg import Float64, String
+
+    rclpy.init(
+        args=[
+            '--ros-args',
+            '-p', 'adrc_decoupled_enabled:=true',
+            '-p', 'enable_residual:=true',
+            '-p', 'residual_timeout:=0.5',
+            '-p', 'speed_scale_filter_tau:=0.08',
+            '-p', 'speed_scale_release_low_speed:=0.15',
+            '-p', 'speed_scale_release_high_speed:=0.35',
+        ],
+        domain_id=85,
+    )
+    node = EffortDrive()
+    try:
+        statuses = []
+        node.diagnostics_publisher = SimpleNamespace(
+            publish=lambda msg: statuses.append(json.loads(msg.data))
+        )
+        node.max_effort_rate = 1e6
+        node.max_wheel_acceleration = 1e6
+        node._episode_callback(String(data=json.dumps({'state': 'FOLLOWING'})))
+        node._speed_scale_callback(Float64(data=0.70))
+
+        def step_with_v(v_cmd, dt_ns=10_000_000):
+            cmd = Twist()
+            cmd.linear.x = v_cmd
+            node._cmd_vel_callback(cmd)
+            msg = JointState(name=[node.left_joint, node.right_joint], velocity=[0.0, 0.0])
+            msg.header.stamp = node.get_clock().now().to_msg()
+            node._joint_state_callback(msg)
+            node.last_control_ns = node.get_clock().now().nanoseconds - dt_ns
+            node.last_torque_status_publish_ns = 0
+            node._control_update()
+            return statuses[-1]['speed_scale_applied']
+
+        # 1. Cruising at 0.75 m/s: LPF ramps smoothly from 1.0 toward 0.70 (no instant step jump).
+        first = step_with_v(0.75, dt_ns=10_000_000)
+        assert 0.90 < first < 0.99
+        for _ in range(80):
+            last_cruise = step_with_v(0.75, dt_ns=10_000_000)
+        assert last_cruise == pytest.approx(0.70, abs=1e-3)
+
+        # 2. Mid-braking at 0.25 m/s (midpoint of [0.15, 0.35]): blends halfway -> 0.85.
+        for _ in range(80):
+            mid = step_with_v(0.25, dt_ns=10_000_000)
+        assert mid == pytest.approx(0.85, abs=1e-3)
+
+        # 3. Goal approach at 0.10 m/s (< 0.15 m/s): releases fully back to 1.0.
+        for _ in range(80):
+            final = step_with_v(0.10, dt_ns=10_000_000)
+        assert final == pytest.approx(1.0, abs=1e-3)
+        assert node.target_velocity[0] == pytest.approx(0.10 / node.wheel_radius, rel=1e-3)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()

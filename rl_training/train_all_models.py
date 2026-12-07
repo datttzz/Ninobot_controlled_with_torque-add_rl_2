@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Train all RL (SAC) models present in the Nino Robotics codebase.
 
-Filters the repository down to the 7 trainable SAC configurations
-(4 multi-terrain 0.75 m/s models + 3 legacy single-terrain models) while
-documenting the 7 classical non-RL baselines (PI, PID, LQR, SMC, LADRC,
-LADRC-BS, LADRC-Opt) that do not require RL training.
+Filters the repository down to the 8 trainable SAC configurations
+(5 multi-terrain 0.75 m/s models + 3 legacy single-terrain models) while
+documenting the 8 classical non-RL baselines (PI, PID, LQR, SMC, LADRC,
+LADRC-BS, LADRC-Opt, LADRC-Decoupled) that do not require RL training.
 
 Supports:
 - Sequential execution by default (--max-parallel 1) or parallel workstation
@@ -57,6 +57,15 @@ class ModelSpec:
 
 # Filtered registry of all trainable RL (SAC) models currently in the codebase.
 MODELS: tuple[ModelSpec, ...] = (
+    ModelSpec(
+        key='multi_ladrc_decoupled_sac_v3',
+        group='multi_terrain_075ms',
+        label='Decoupled Body LADRC + Speed/Diff-Gated SAC v3 (0.75 m/s, 20 Hz, 3 maps)',
+        config='rl_training/config/multi_terrain_075ms/sac_ladrc_decoupled_v3.yaml',
+        map_path='maps/hall_01.yaml',
+        base_controller='DecoupledBodyADRC (effort_drive_adrc_decoupled.yaml: wc_v=45, wc_w=115)',
+        description='Proposed v3: decoupled (v,Omega) LADRC+FF + 20Hz speed_diff_gated + split EMA (0.35/0.75) + log1p vib + PBRS + speed_hold + clip_penalty',
+    ),
     ModelSpec(
         key='multi_ladrc_opt_sac',
         group='multi_terrain_075ms',
@@ -139,6 +148,7 @@ CLASSICAL_NON_RL_CONTROLLERS: tuple[dict[str, str], ...] = (
     {'name': 'LADRC / ESO', 'config': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc.yaml'},
     {'name': 'LADRC-BS (LESO)', 'config': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_bs.yaml'},
     {'name': 'LADRC-Opt (LESO)', 'config': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_opt.yaml'},
+    {'name': 'LADRC-Decoupled (Body v,Omega)', 'config': 'rl_training/config/multi_terrain_075ms/effort_drive_adrc_decoupled.yaml'},
 )
 
 

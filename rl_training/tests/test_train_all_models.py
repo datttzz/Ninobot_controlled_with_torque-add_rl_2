@@ -19,14 +19,15 @@ def make_zip(path: Path, timesteps: int) -> None:
         archive.writestr('data', json.dumps({'num_timesteps': timesteps}))
 
 
-def test_all_seven_models_validate_against_repo():
-    assert len(tam.MODELS) == 7
-    assert len(tam.SUITES['all']) == 7
-    assert len(tam.SUITES['multi']) == 4
+def test_all_eight_models_validate_against_repo():
+    assert len(tam.MODELS) == 8
+    assert len(tam.SUITES['all']) == 8
+    assert len(tam.SUITES['multi']) == 5
     assert len(tam.SUITES['single']) == 3
     jobs = tam.build_jobs(list(tam.MODELS), seeds=[1], steps=100000, mode='train')
-    assert len(jobs) == 7
+    assert len(jobs) == 8
     assert {j['model_key'] for j in jobs} == {
+        'multi_ladrc_decoupled_sac_v3',
         'multi_ladrc_opt_sac',
         'multi_ladrc_sac',
         'multi_pi_sac_gated',
@@ -40,6 +41,7 @@ def test_all_seven_models_validate_against_repo():
 def test_dry_run_and_list_models_without_ros(capsys):
     assert tam.main(['--list-models']) == 0
     out = capsys.readouterr().out
+    assert 'multi_ladrc_decoupled_sac_v3' in out
     assert 'multi_ladrc_opt_sac' in out
     assert 'multi_ladrc_sac' in out
     assert 'single_pothole_1ms_sac' in out
@@ -48,8 +50,8 @@ def test_dry_run_and_list_models_without_ros(capsys):
     assert tam.main(['--dry-run', '--steps', '100000', '--seeds', '1', '--max-parallel', '3']) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan['dry_run'] is True
-    assert plan['total_jobs'] == 7
-    assert [j['slot_domain_id_example'] for j in plan['jobs']] == [78, 79, 80, 78, 79, 80, 78]
+    assert plan['total_jobs'] == 8
+    assert [j['slot_domain_id_example'] for j in plan['jobs']] == [78, 79, 80, 78, 79, 80, 78, 79]
 
 
 def test_find_latest_model_pair_prefers_highest_paired_steps(tmp_path):

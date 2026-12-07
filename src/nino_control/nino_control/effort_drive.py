@@ -10,8 +10,8 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Float64MultiArray, String
-from nino_control.adrc import LinearWheelADRC
+from std_msgs.msg import Float64, Float64MultiArray, String
+from nino_control.adrc import DecoupledBodyADRC, LinearWheelADRC
 from nino_control.lqr import DifferentialDriveLQI
 from nino_control.smc import IntegralWheelSMC
 from nino_control.residual import ResidualGate
@@ -60,11 +60,23 @@ class EffortDrive(Node):
         self.declare_parameter("enable_residual", False)
         self.declare_parameter("max_residual_torque", 0.3)
         self.declare_parameter("residual_timeout", 0.2)
+        self.declare_parameter("speed_scale_filter_tau", 0.0)
+        self.declare_parameter("speed_scale_release_low_speed", 0.0)
+        self.declare_parameter("speed_scale_release_high_speed", 0.0)
         self.declare_parameter("adrc_enabled", False)
         self.declare_parameter("adrc_b0", 99.0)
         self.declare_parameter("adrc_omega_c", 30.0)
         self.declare_parameter("adrc_omega_o", 25.0)
         self.declare_parameter("adrc_disturbance_limit", 1.5)
+        self.declare_parameter("adrc_decoupled_enabled", False)
+        self.declare_parameter("adrc_mass_eff", 5.18)
+        self.declare_parameter("adrc_yaw_inertia_eff", 0.120)
+        self.declare_parameter("adrc_omega_c_linear", 45.0)
+        self.declare_parameter("adrc_omega_o_linear", 135.0)
+        self.declare_parameter("adrc_omega_c_yaw", 85.0)
+        self.declare_parameter("adrc_omega_o_yaw", 255.0)
+        self.declare_parameter("adrc_disturbance_limit_linear", 2.5)
+        self.declare_parameter("adrc_disturbance_limit_yaw", 2.0)
         self.declare_parameter("smc_enabled", False)
         self.declare_parameter("smc_inertia", 0.0101)
         self.declare_parameter("smc_damping", 0.02)
@@ -115,10 +127,15 @@ class EffortDrive(Node):
         self.derivatives = [MeasurementDerivative(float(
             self.get_parameter("derivative_filter_seconds").value)) for _ in range(2)]
         self.adrc_enabled = bool(self.get_parameter("adrc_enabled").value)
+        self.adrc_decoupled_enabled = bool(
+            self.get_parameter("adrc_decoupled_enabled").value
+        )
         self.smc_enabled = bool(self.get_parameter("smc_enabled").value)
         self.lqr_enabled = bool(self.get_parameter("lqr_enabled").value)
-        if sum((self.adrc_enabled, self.smc_enabled, self.lqr_enabled)) > 1:
-            raise ValueError("At most one of adrc_enabled, smc_enabled, lqr_enabled may be true")
+        if sum((self.adrc_enabled, self.adrc_decoupled_enabled, self.smc_enabled, self.lqr_enabled)) > 1:
+            raise ValueError(
+                "At most one of adrc_enabled, adrc_decoupled_enabled, smc_enabled, lqr_enabled may be true"
+            )
         self.adrc_b0 = float(self.get_parameter("adrc_b0").value)
         self.adrc_omega_c = float(self.get_parameter("adrc_omega_c").value)
         self.adrc_omega_o = float(self.get_parameter("adrc_omega_o").value)
@@ -138,6 +155,28 @@ class EffortDrive(Node):
             ]
             if self.adrc_enabled
             else []
+        )
+        self.adrc_decoupled = (
+            DecoupledBodyADRC(
+                wheel_radius=self.wheel_radius,
+                wheel_separation=self.wheel_separation,
+                mass_eff=float(self.get_parameter("adrc_mass_eff").value),
+                yaw_inertia_eff=float(self.get_parameter("adrc_yaw_inertia_eff").value),
+                omega_c_linear=float(self.get_parameter("adrc_omega_c_linear").value),
+                omega_o_linear=float(self.get_parameter("adrc_omega_o_linear").value),
+                omega_c_yaw=float(self.get_parameter("adrc_omega_c_yaw").value),
+                omega_o_yaw=float(self.get_parameter("adrc_omega_o_yaw").value),
+                disturbance_torque_limit_linear=min(
+                    float(self.get_parameter("adrc_disturbance_limit_linear").value),
+                    2.0 * self.max_velocity_torque,
+                ),
+                disturbance_torque_limit_yaw=min(
+                    float(self.get_parameter("adrc_disturbance_limit_yaw").value),
+                    2.0 * self.max_velocity_torque,
+                ),
+            )
+            if self.adrc_decoupled_enabled
+            else None
         )
         self.smc = (
             [
@@ -224,9 +263,37 @@ class EffortDrive(Node):
         # ACK nhận lệnh, không phải bằng chứng mô-men đã tác động lên bánh.
         self.residual_receipt_publisher = self.create_publisher(String, '/wheel_residual_receipt', 1)
         self.diagnostics_publisher = self.create_publisher(String, '/wheel_control_status', 10)
+        self.min_speed_scale = 0.65
+        self.speed_scale_filter_tau = float(
+            self.get_parameter("speed_scale_filter_tau").value
+        )
+        self.speed_scale_release_low_speed = float(
+            self.get_parameter("speed_scale_release_low_speed").value
+        )
+        self.speed_scale_release_high_speed = float(
+            self.get_parameter("speed_scale_release_high_speed").value
+        )
+        if not isfinite(self.speed_scale_filter_tau) or self.speed_scale_filter_tau < 0.0:
+            raise ValueError(
+                f"speed_scale_filter_tau must be finite and non-negative, got {self.speed_scale_filter_tau}"
+            )
+        if (
+            not isfinite(self.speed_scale_release_low_speed)
+            or not isfinite(self.speed_scale_release_high_speed)
+            or self.speed_scale_release_low_speed < 0.0
+            or self.speed_scale_release_high_speed < self.speed_scale_release_low_speed
+        ):
+            raise ValueError(
+                "speed_scale_release speeds must satisfy 0 <= low <= high"
+            )
+        self.speed_scale_command = 1.0
+        self.speed_scale_filtered = 1.0
+        self.speed_scale_received = None
         if self.residual.enabled:
             self.create_subscription(Float64MultiArray, "/wheel_torque_residual",
                                      self._residual_callback, 1)
+            self.create_subscription(Float64, "/wheel_speed_scale",
+                                     self._speed_scale_callback, 1)
             self.create_subscription(String, "/episode/state", self._episode_callback,
                                      QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.odom_publisher = self.create_publisher(
@@ -280,6 +347,19 @@ class EffortDrive(Node):
             "/wheel_effort_controller/commands"
         )
 
+    def _clear_speed_scale(self) -> None:
+        self.speed_scale_command = 1.0
+        self.speed_scale_filtered = 1.0
+        self.speed_scale_received = None
+
+    def _speed_scale_callback(self, message: Float64) -> None:
+        value = float(message.data)
+        if not isfinite(value) or not self.residual.enabled or not self.residual.following:
+            self._clear_speed_scale()
+            return
+        self.speed_scale_command = clamp(value, self.min_speed_scale, 1.0)
+        self.speed_scale_received = monotonic()
+
     def _cmd_vel_callback(self, message: Twist) -> None:
         if not isfinite(message.linear.x) or not isfinite(message.angular.z):
             self.get_logger().error("Ignoring non-finite /cmd_vel command")
@@ -289,10 +369,13 @@ class EffortDrive(Node):
         self.last_cmd_ns = self.get_clock().now().nanoseconds
         if abs(self.requested_linear) < 1e-9 and abs(self.requested_angular) < 1e-9:
             self.residual.clear()
+            self._clear_speed_scale()
             for derivative in self.derivatives:
                 derivative.reset()
             for observer in self.adrc:
                 observer.reset()
+            if self.adrc_decoupled is not None:
+                self.adrc_decoupled.reset()
             for controller in self.smc:
                 controller.reset()
             if self.lqr is not None:
@@ -307,9 +390,12 @@ class EffortDrive(Node):
 
     def _episode_callback(self, message):
         try:
-            self.residual.set_following(json.loads(message.data).get('state') == 'FOLLOWING')
+            following = json.loads(message.data).get('state') == 'FOLLOWING'
         except (ValueError, AttributeError):
-            self.residual.set_following(False)
+            following = False
+        if not following or following != self.residual.following:
+            self._clear_speed_scale()
+        self.residual.set_following(following)
 
     def _torque_callback(self, message: Float64MultiArray) -> None:
         if len(message.data) != 2:
@@ -334,11 +420,14 @@ class EffortDrive(Node):
             derivative.reset()
         for observer in self.adrc:
             observer.reset()
+        if self.adrc_decoupled is not None:
+            self.adrc_decoupled.reset()
         for controller in self.smc:
             controller.reset()
         if self.lqr is not None:
             self.lqr.reset()
         self.residual.clear()
+        self._clear_speed_scale()
 
     def _invalidate_feedback(self, reason):
         """Không đóng dấu mới cho tốc độ cũ; dùng chung cho PI và PID."""
@@ -350,10 +439,13 @@ class EffortDrive(Node):
         self.error_integral = [0.0, 0.0]
         self.target_velocity = [0.0, 0.0]
         self.residual.clear()
+        self._clear_speed_scale()
         for derivative in self.derivatives:
             derivative.reset()
         for observer in self.adrc:
             observer.reset()
+        if self.adrc_decoupled is not None:
+            self.adrc_decoupled.reset()
         for controller in self.smc:
             controller.reset()
         if self.lqr is not None:
@@ -412,6 +504,7 @@ class EffortDrive(Node):
             and (now_ns - self.last_torque_ns) * 1.0e-9 <= self.torque_timeout
         )
         base_efforts, residual_applied = [0.0, 0.0], [0.0, 0.0]
+        applied_speed_scale = 1.0
         residual_evaluated_wall = None
         saturated = [False, False]
         if torque_override_active:
@@ -433,10 +526,48 @@ class EffortDrive(Node):
                         derivative.reset()
                 for observer in self.adrc:
                     observer.reset()
+                if self.adrc_decoupled is not None:
+                    self.adrc_decoupled.reset()
                 for controller in self.smc:
                     controller.reset()
                 if self.lqr is not None:
                     self.lqr.reset()
+            else:
+                speed_scale_wall = monotonic()
+                speed_scale_active = (
+                    self.residual.enabled
+                    and self.residual.following
+                    and command_is_fresh
+                    and self.speed_scale_received is not None
+                    and 0.0 <= speed_scale_wall - self.speed_scale_received <= self.residual.timeout
+                )
+                if speed_scale_active:
+                    target_scale = self.speed_scale_command
+                    if self.speed_scale_release_high_speed > self.speed_scale_release_low_speed:
+                        span = (
+                            self.speed_scale_release_high_speed
+                            - self.speed_scale_release_low_speed
+                        )
+                        blend = clamp(
+                            (abs(linear) - self.speed_scale_release_low_speed) / span,
+                            0.0,
+                            1.0,
+                        )
+                        target_scale = 1.0 - blend * (1.0 - target_scale)
+                    if self.speed_scale_filter_tau > 0.0:
+                        alpha = dt / (self.speed_scale_filter_tau + dt)
+                        self.speed_scale_filtered += alpha * (
+                            target_scale - self.speed_scale_filtered
+                        )
+                        applied_speed_scale = clamp(
+                            self.speed_scale_filtered, self.min_speed_scale, 1.0
+                        )
+                    else:
+                        self.speed_scale_filtered = target_scale
+                        applied_speed_scale = target_scale
+                    linear = linear * applied_speed_scale
+                else:
+                    self.speed_scale_filtered = 1.0
             requested_targets = wheel_angular_targets(
                 linear, angular, self.wheel_radius, self.wheel_separation
             )
@@ -461,6 +592,20 @@ class EffortDrive(Node):
                     self.target_velocity,
                     target_accels,
                     self.wheel_velocity,
+                    dt,
+                )
+                candidate_integrals = [0.0, 0.0]
+                for index, effort in enumerate(raw_base_efforts):
+                    saturated[index] = abs(effort) >= self.max_velocity_torque
+                    efforts.append(
+                        clamp(effort, -self.max_velocity_torque, self.max_velocity_torque)
+                    )
+            elif self.adrc_decoupled_enabled:
+                raw_base_efforts = self.adrc_decoupled.update(
+                    self.target_velocity,
+                    target_accels,
+                    self.wheel_velocity,
+                    self.applied_effort,
                     dt,
                 )
                 candidate_integrals = [0.0, 0.0]
@@ -582,6 +727,14 @@ class EffortDrive(Node):
                 velocity_kd=self.kd, derivative_alpha=[d.alpha for d in self.derivatives],
                 adrc_enabled=self.adrc_enabled,
                 adrc_disturbance_torque=[obs.disturbance_torque for obs in self.adrc] if self.adrc_enabled else [0.0, 0.0],
+                adrc_decoupled_enabled=self.adrc_decoupled_enabled,
+                adrc_body_disturbance_torque=(
+                    list(self.adrc_decoupled.disturbance_body)
+                    if self.adrc_decoupled is not None
+                    else [0.0, 0.0]
+                ),
+                speed_scale_applied=applied_speed_scale,
+                speed_scale_requested=self.speed_scale_command,
                 smc_enabled=self.smc_enabled,
                 smc_surface=[ctrl.surface for ctrl in self.smc] if self.smc_enabled else [0.0, 0.0],
                 lqr_enabled=self.lqr_enabled,

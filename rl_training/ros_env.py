@@ -33,17 +33,23 @@ from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import Imu, JointState
-from std_msgs.msg import Float64MultiArray, String
+from std_msgs.msg import Float64, Float64MultiArray, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from features import (calculate_reward, imu_features, path_features,
                       TimedSamples, SensorWindowError, AsymmetricGate,
-                      decode_gated_residual, ObservationHistory)
+                      decode_gated_residual, decode_speed_diff_residual,
+                      ObservationHistory)
 from episode_outcome import InfrastructureFault, navigation_outcome
 from startup import StartupFault, retry_startup
 from experiment_guard import ResourceGuard
 from mission_measurement import pose_evidence, mission_conditions
+
+INTEGRATED_REWARD_VERSIONS = (
+    'integrated_tracking_vibration_v2',
+    'integrated_tracking_vibration_v3',
+)
 
 OBSERVATIONS = [
     'cross_track', 'heading_error', 'remaining', 'roll', 'pitch',
@@ -60,10 +66,16 @@ def observation_names_for_config(env_cfg):
     frame = list(OBSERVATIONS)
     if not env_cfg.get('include_remaining', True):
         frame.remove('remaining')
-    if env_cfg.get('action_mode', 'direct') == 'common_diff_gated':
+    if env_cfg.get('action_mode', 'direct') in ('common_diff_gated', 'speed_diff_gated'):
         frame.append('asymmetric_gate')
     if env_cfg.get('include_eso_disturbance', False):
         frame.extend(['eso_dist_left', 'eso_dist_right'])
+    if env_cfg.get('include_body_eso_disturbance', False):
+        frame.extend(['eso_body_v', 'eso_body_omega'])
+    if env_cfg.get('include_body_vel_error', False):
+        frame.extend(['vel_err_linear', 'vel_err_yaw'])
+    if env_cfg.get('include_base_sat_ratio', False):
+        frame.extend(['base_sat_left', 'base_sat_right'])
     steps = int(env_cfg.get('history_steps', 1))
     if steps < 1:
         raise ValueError('history_steps must be a positive integer')
@@ -72,6 +84,21 @@ def observation_names_for_config(env_cfg):
     stacked = [f't-{steps-1-i}:{name}' if i < steps-1 else f't0:{name}'
                for i in range(steps) for name in frame]
     return frame, stacked
+
+
+def _step_clip_norm(info):
+    """Normalized [0, 1] saturation/slew clipping rate over the transition."""
+    samples = info.get('control_timing_samples') or []
+    if samples:
+        vals = []
+        for sample in samples:
+            sat = sample.get('saturated') or (False, False)
+            slew = sample.get('slew_limited') or (False, False)
+            vals.append(0.5 * sum(int(bool(a) or bool(b)) for a, b in zip(sat, slew)))
+        return float(np.mean(vals))
+    sat = info.get('saturated') or (False, False)
+    slew = info.get('slew_limited') or (False, False)
+    return float(0.5 * sum(int(bool(a) or bool(b)) for a, b in zip(sat, slew)))
 
 TRANSITION_TIMING_FIELDS = (
     'transition_start_sim_s', 'step_entry_sim_s', 'reward_start_sim_s',
@@ -170,6 +197,7 @@ class Bridge(Node):
         self.create_subscription(String, '/episode/state', self.on_state, latch)
         self.create_subscription(PathMessage, '/episode/reference_path', self.on_path, latch)
         self.residual_pub = self.create_publisher(Float64MultiArray, '/wheel_torque_residual', 1)
+        self.speed_scale_pub = self.create_publisher(Float64, '/wheel_speed_scale', 1)
         self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
         self.lease_pub = self.create_publisher(String, '/episode/simulation_lease', 1)
         self.navigator = ActionClient(self, NavigateToPose, '/navigate_to_pose')
@@ -299,6 +327,9 @@ class Bridge(Node):
     def command(self, values):
         self.residual_pub.publish(Float64MultiArray(data=[float(v) for v in values]))
 
+    def command_speed_scale(self, scale):
+        self.speed_scale_pub.publish(Float64(data=float(scale)))
+
 
 class NinoResidualEnv(gym.Env):
     metadata = {'render_modes': []}
@@ -313,12 +344,16 @@ class NinoResidualEnv(gym.Env):
                 self.cfg[key] = str((Path(__file__).resolve().parents[1]/self.cfg[key]).resolve())
         self.weights = dict(config['reward'])
         self.sensor_processing = config.get('sensor_processing')
-        if self.weights.get('version') == 'integrated_tracking_vibration_v2':
+        if self.weights.get('version') in INTEGRATED_REWARD_VERSIONS:
             if not self.cfg.get('synchronous_steps') or self.sensor_processing is None:
                 raise ValueError('Integrated reward requires synchronous_steps and sensor_processing')
             for key in ('cross_track_ref_m','heading_ref_rad','ay_ref_m_s2','az_ref_m_s2'):
                 if not isfinite(self.weights[key]) or self.weights[key] <= 0:
                     raise ValueError(f'{key} must be finite and positive')
+            if self.weights.get('version') == 'integrated_tracking_vibration_v3':
+                for key in ('pbrs_ct', 'speed_hold', 'clip_penalty'):
+                    if key in self.weights and (not isfinite(self.weights[key]) or self.weights[key] < 0):
+                        raise ValueError(f'{key} must be finite and non-negative')
         self.map_path = Path(map_path).expanduser().resolve()
         if not self.map_path.is_file():
             raise ValueError(f'Map not found: {self.map_path}')
@@ -331,17 +366,26 @@ class NinoResidualEnv(gym.Env):
         if self.cfg['residual_limit'] > 0.3:
             raise ValueError('First-stage residual_limit must be <= 0.3 N.m')
         self.action_mode = self.cfg.get('action_mode', 'direct')
-        if self.action_mode not in ('direct', 'common_diff_gated'):
+        if self.action_mode not in ('direct', 'common_diff_gated', 'speed_diff_gated'):
             raise ValueError(f'Unknown action_mode: {self.action_mode}')
         if self.action_mode == 'common_diff_gated':
             self.common_limit = float(self.cfg.get('common_residual_limit', self.cfg['residual_limit']))
             self.diff_limit = float(self.cfg.get('diff_residual_limit', 0.5*self.cfg['residual_limit']))
+            self.min_speed_scale = None
             if (not isfinite(self.common_limit) or not 0 < self.common_limit <= self.cfg['residual_limit']
                     or not isfinite(self.diff_limit) or not 0 <= self.diff_limit <= self.cfg['residual_limit']):
                 raise ValueError('common_residual_limit and diff_residual_limit must be within residual_limit')
             self.asymmetric_gate = AsymmetricGate(**self.cfg.get('asymmetric_gate', {}))
+        elif self.action_mode == 'speed_diff_gated':
+            self.common_limit = None
+            self.min_speed_scale = float(self.cfg.get('min_speed_scale', 0.65))
+            self.diff_limit = float(self.cfg.get('diff_residual_limit', self.cfg['residual_limit']))
+            if (not isfinite(self.min_speed_scale) or not 0.0 < self.min_speed_scale <= 1.0
+                    or not isfinite(self.diff_limit) or not 0.0 <= self.diff_limit <= self.cfg['residual_limit']):
+                raise ValueError('min_speed_scale must be in (0, 1] and diff_residual_limit within residual_limit')
+            self.asymmetric_gate = AsymmetricGate(**self.cfg.get('asymmetric_gate', {}))
         else:
-            self.common_limit = self.diff_limit = None
+            self.common_limit = self.diff_limit = self.min_speed_scale = None
             self.asymmetric_gate = None
         gate_override = self.cfg.get('gate_override')
         if gate_override is not None:
@@ -354,10 +398,34 @@ class NinoResidualEnv(gym.Env):
         self.eso_disturbance_scale = float(self.cfg.get('eso_disturbance_scale', 1.5))
         if not isfinite(self.eso_disturbance_scale) or self.eso_disturbance_scale <= 0.0:
             raise ValueError('eso_disturbance_scale must be finite and positive')
+        self.include_body_eso_disturbance = bool(self.cfg.get('include_body_eso_disturbance', False))
+        self.eso_body_linear_scale = float(self.cfg.get('eso_body_linear_scale', 2.5))
+        self.eso_body_yaw_scale = float(self.cfg.get('eso_body_yaw_scale', 2.0))
+        self.include_body_vel_error = bool(self.cfg.get('include_body_vel_error', False))
+        self.include_base_sat_ratio = bool(self.cfg.get('include_base_sat_ratio', False))
+        self.base_torque_limit = float(self.cfg.get('base_torque_limit', 2.0))
+        for name, val in (
+            ('eso_body_linear_scale', self.eso_body_linear_scale),
+            ('eso_body_yaw_scale', self.eso_body_yaw_scale),
+            ('base_torque_limit', self.base_torque_limit),
+        ):
+            if not isfinite(val) or val <= 0.0:
+                raise ValueError(f'{name} must be finite and positive')
         self.use_filtered_imu_obs = bool(self.cfg.get('use_filtered_imu_obs', False))
         self.action_ema_alpha = float(self.cfg.get('action_ema_alpha', 1.0))
         if not isfinite(self.action_ema_alpha) or not 0.0 < self.action_ema_alpha <= 1.0:
             raise ValueError('action_ema_alpha must be in (0, 1]')
+        alpha0_key = (
+            'action_ema_alpha_speed'
+            if self.action_mode == 'speed_diff_gated' and 'action_ema_alpha_speed' in self.cfg
+            else 'action_ema_alpha_common'
+        )
+        alpha0 = float(self.cfg.get(alpha0_key, self.action_ema_alpha))
+        alpha1 = float(self.cfg.get('action_ema_alpha_diff', self.action_ema_alpha))
+        for name, val in ((alpha0_key, alpha0), ('action_ema_alpha_diff', alpha1)):
+            if not isfinite(val) or not 0.0 < val <= 1.0:
+                raise ValueError(f'{name} must be in (0, 1]')
+        self.action_ema_alphas = np.array([alpha0, alpha1], dtype=np.float32)
         self.history_steps = int(self.cfg.get('history_steps', 1))
         if self.history_steps < 1:
             raise ValueError('history_steps must be a positive integer')
@@ -404,6 +472,8 @@ class NinoResidualEnv(gym.Env):
         self.sync_stats_topic = '/world/long_hall/stats'
         self.sync_lease = None
         self.sync_physical = None
+        self.sync_speed_scale = None
+        self.previous_cross_track = 0.0
         self.sync_sequence = 0
         self.sync_heartbeat_thread = None
         self.sync_heartbeat_error = None
@@ -415,6 +485,10 @@ class NinoResidualEnv(gym.Env):
             if self.sync_lease is not None:
                 self.bridge.lease_pub.publish(String(data=json.dumps(self.sync_lease)))
                 self.sync_last_heartbeat_wall = monotonic()
+            sync_speed_scale = getattr(self, 'sync_speed_scale', None)
+            if sync_speed_scale is not None and hasattr(self.bridge, 'command_speed_scale'):
+                scale = sync_speed_scale if self.bridge.state.get('state') == 'FOLLOWING' else 1.0
+                self.bridge.command_speed_scale(scale)
             if self.sync_physical is not None:
                 values = self.sync_physical if self.bridge.state.get('state') == 'FOLLOWING' else (0., 0.)
                 self.bridge.command(values)
@@ -467,6 +541,7 @@ class NinoResidualEnv(gym.Env):
             raise InfrastructureFault('Gazebo advanced beyond the requested transition')
         with self.sync_command_lock:
             self.sync_physical = None
+            self.sync_speed_scale = None
         # EpisodeManager runs on its own single-threaded executor and waits for
         # /clock to reach anchor before acknowledging 'paused'; 0.5s is too tight
         # under brief WSL2/Nav2 bringup CPU spikes.
@@ -575,7 +650,7 @@ class NinoResidualEnv(gym.Env):
                 self._wait_reward_reset(start, commit=True)
         return start
 
-    def _sync_prepare_action(self, physical):
+    def _sync_prepare_action(self, physical, speed_scale=None):
         if getattr(self,'sync_stats_topic',None) == '/stats' and not self._sync_root_stats_owned():
             raise InfrastructureFault('Fast statistics publisher ownership changed')
         stats = self._sync_physics_snapshot()
@@ -591,8 +666,11 @@ class NinoResidualEnv(gym.Env):
             raise InfrastructureFault('Invalid action acknowledgement wait budget')
         with self.sync_command_lock:
             self.sync_physical = np.asarray(physical).copy()
+            self.sync_speed_scale = None if speed_scale is None else float(speed_scale)
         request_wall = monotonic()
         deadline = request_wall+budget
+        if speed_scale is not None and hasattr(self.bridge, 'command_speed_scale'):
+            self.bridge.command_speed_scale(speed_scale)
         self.bridge.command(physical)
         limit = getattr(self,'controller_residual_limit',self.cfg['residual_limit'])
 
@@ -666,7 +744,7 @@ class NinoResidualEnv(gym.Env):
         child = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
         self.children.append(child)
 
-    def _wait(self, predicate, timeout=None, residual=None):
+    def _wait(self, predicate, timeout=None, residual=None, speed_scale=None):
         deadline = monotonic()+(timeout or self.cfg['startup_timeout'])
         while not predicate():
             if getattr(self, "guard", None) is not None: self.guard.check()
@@ -682,6 +760,9 @@ class NinoResidualEnv(gym.Env):
                 raise InfrastructureFault(f'ROS callback failed: {self.executor_error}')
             if getattr(self, 'sync_heartbeat_error', None) is not None:
                 raise InfrastructureFault(f'Simulation heartbeat publisher failed: {self.sync_heartbeat_error}')
+            if speed_scale is not None and hasattr(self.bridge, 'command_speed_scale'):
+                scale = speed_scale if self.bridge.state.get('state') == 'FOLLOWING' else 1.0
+                self.bridge.command_speed_scale(scale)
             if residual is not None:
                 values = residual if self.bridge.state.get('state') == 'FOLLOWING' else (0.0, 0.0)
                 self.bridge.command(values)
@@ -843,6 +924,8 @@ class NinoResidualEnv(gym.Env):
                 simulation.append('world:='+active_world)
             if self.cfg.get('effort_drive_config'):
                 simulation.append('effort_drive_config:='+self.cfg['effort_drive_config'])
+            if self.cfg.get('urdf_file'):
+                simulation.append('urdf_file:='+str(self.cfg['urdf_file']))
             self._start('simulation', simulation)
             startup_stage = 'simulation odometry/IMU'
             self._wait(lambda: 'odom' in self.bridge.data and 'imu' in self.bridge.data)
@@ -960,7 +1043,8 @@ class NinoResidualEnv(gym.Env):
                 navigation_outcome(wrapped.status, wrapped.result.error_code, wrapped.result.error_msg)
                 raise RuntimeError(f'Navigation failed during reset: {wrapped}')
             required_keys = ('imu', 'odom', 'joints', 'cmd', 'base', 'residual', 'total')
-            if getattr(self, 'include_eso_disturbance', False):
+            if (getattr(self, 'include_eso_disturbance', False)
+                    or getattr(self, 'include_body_eso_disturbance', False)):
                 required_keys = (*required_keys, 'control_status')
             self._wait(lambda: self.bridge.reference is not None and all(k in self.bridge.data for k in required_keys))
             self.last_action = np.zeros(2, dtype=np.float32)
@@ -983,6 +1067,7 @@ class NinoResidualEnv(gym.Env):
                 self.obs_history.commit(self._last_frame_obs)
             self._reset_transition_timing(self.start_sim, monotonic())
             self.previous_progress = info['progress']
+            self.previous_cross_track = info.get('cross_track', 0.0)
             self.finished = False
             self.records = (self.session_dir/'steps.jsonl').open('w')
             if self.cfg.get('benchmark_controller'):
@@ -1068,6 +1153,19 @@ class NinoResidualEnv(gym.Env):
             eso_dist = [float(x) for x in status['adrc_disturbance_torque']]
             scale = float(getattr(self, 'eso_disturbance_scale', 1.5))
             obs_values.extend([eso_dist[0]/scale, eso_dist[1]/scale])
+        body_eso_dist = None
+        if getattr(self, 'include_body_eso_disturbance', False):
+            if status is None or 'adrc_body_disturbance_torque' not in status:
+                raise ObservationNotReady('Waiting for fresh body ESO disturbance estimate')
+            body_eso_dist = [float(x) for x in status['adrc_body_disturbance_torque']]
+            v_scale = float(getattr(self, 'eso_body_linear_scale', 2.5))
+            w_scale = float(getattr(self, 'eso_body_yaw_scale', 2.0))
+            obs_values.extend([body_eso_dist[0]/v_scale, body_eso_dist[1]/w_scale])
+        if getattr(self, 'include_body_vel_error', False):
+            obs_values.extend([(cmd.linear.x - v.linear.x)/0.5, cmd.angular.z - v.angular.z])
+        if getattr(self, 'include_base_sat_ratio', False):
+            base_limit = float(getattr(self, 'base_torque_limit', 2.0))
+            obs_values.extend([abs(float(base[0]))/base_limit, abs(float(base[1]))/base_limit])
         frame_obs = np.array(obs_values, dtype=np.float32)
         self._last_frame_obs = frame_obs
         if getattr(self, 'obs_history', None) is not None:
@@ -1110,6 +1208,8 @@ class NinoResidualEnv(gym.Env):
                           'direct_torque_without_feedback')})
             if eso_dist is not None:
                 info['eso_disturbance_torque'] = eso_dist
+            if body_eso_dist is not None:
+                info['eso_body_disturbance_torque'] = body_eso_dist
         elif self.cfg.get('benchmark_controller'):
             raise ObservationNotReady('Waiting for fresh controller diagnostics')
         return np.clip(observation, -10, 10), info
@@ -1195,7 +1295,7 @@ class NinoResidualEnv(gym.Env):
             status='missing_terminal_bracket_no_extrapolation'
         return support,status
 
-    def _fresh_observation(self, residual=None):
+    def _fresh_observation(self, residual=None, speed_scale=None):
         # CUDA/optimizer work can delay the single-threaded ROS executor. A
         # /clock callback alone can finish the step wait before sensor/TF
         # callbacks run. Pump callbacks until data passes the existing checks.
@@ -1210,7 +1310,10 @@ class NinoResidualEnv(gym.Env):
                 return False
 
         try:
-            self._wait(capture, timeout=self.cfg['sensor_timeout'], residual=residual)
+            wait_kwargs = dict(timeout=self.cfg['sensor_timeout'], residual=residual)
+            if speed_scale is not None:
+                wait_kwargs['speed_scale'] = speed_scale
+            self._wait(capture, **wait_kwargs)
         except RosWaitTimeout as exc:
             raise RosWaitTimeout(f'{exc}; last observation error: {last_error}') from exc
         return captured[0]
@@ -1231,16 +1334,26 @@ class NinoResidualEnv(gym.Env):
             self.bridge.command([0, 0])
             raise ValueError('Action must be a finite 2-vector')
         raw_action = np.clip(action, -1, 1)
-        ema_alpha = float(getattr(self, 'action_ema_alpha', 1.0))
+        ema_alphas = getattr(self, 'action_ema_alphas', None)
+        if ema_alphas is None:
+            ema_alpha = float(getattr(self, 'action_ema_alpha', 1.0))
+            ema_alphas = np.array([ema_alpha, ema_alpha], dtype=np.float32)
         if not self.residual_enabled:
             effective_action = np.zeros(2, dtype=np.float32)
-        elif ema_alpha < 1.0:
-            effective_action = ((1.0 - ema_alpha) * self.last_action + ema_alpha * raw_action).astype(np.float32)
+        elif np.any(ema_alphas < 1.0):
+            effective_action = ((1.0 - ema_alphas) * self.last_action + ema_alphas * raw_action).astype(np.float32)
         else:
             effective_action = raw_action
-        gate_applied = common_nm = diff_nm = None
+        action_mode = self.cfg.get('action_mode', 'direct')
+        gate_applied = common_nm = diff_nm = speed_scale_cmd = None
         if not self.residual_enabled:
             physical = np.zeros(2)
+            if action_mode == 'speed_diff_gated':
+                speed_scale_cmd = 1.0
+        elif action_mode == 'speed_diff_gated':
+            gate_applied = self.asymmetric_gate.value
+            physical, speed_scale_cmd, diff_nm = decode_speed_diff_residual(
+                effective_action, gate_applied, self.min_speed_scale, self.diff_limit, self.cfg['residual_limit'])
         elif getattr(self, 'asymmetric_gate', None) is not None:
             gate_applied = self.asymmetric_gate.value
             physical, common_nm, diff_nm = decode_gated_residual(
@@ -1252,8 +1365,13 @@ class NinoResidualEnv(gym.Env):
         action_request_sim = self.bridge.get_clock().now().nanoseconds*1e-9
         try:
             if self.cfg.get('synchronous_steps'):
-                action_receipt_request_wall = self._sync_prepare_action(physical)
+                if speed_scale_cmd is not None:
+                    action_receipt_request_wall = self._sync_prepare_action(physical, speed_scale=speed_scale_cmd)
+                else:
+                    action_receipt_request_wall = self._sync_prepare_action(physical)
             else:
+                if speed_scale_cmd is not None and hasattr(self.bridge, 'command_speed_scale'):
+                    self.bridge.command_speed_scale(speed_scale_cmd)
                 self.bridge.command(physical)
         except RosWaitTimeout as exc:
             self._cleanup()
@@ -1266,15 +1384,21 @@ class NinoResidualEnv(gym.Env):
             if self.cfg.get('synchronous_steps'):
                 boundary = self._sync_advance()
             else:
+                wait_kwargs = dict(timeout=5.0, residual=physical)
+                if speed_scale_cmd is not None:
+                    wait_kwargs['speed_scale'] = speed_scale_cmd
                 self._wait(lambda: self.result_future.done() or
                            self.bridge.get_clock().now().nanoseconds*1e-9-before >= self.cfg['step_seconds'],
-                           timeout=5.0, residual=physical)
+                           **wait_kwargs)
             if getattr(self, 'sensor_processing', None) is not None:
                 end = self.bridge.get_clock().now().nanoseconds*1e-9
                 self._wait(lambda: self.bridge.reward_samples_ready(end),
                            timeout=self.cfg['sensor_timeout'])
             self.last_action = effective_action if self.residual_enabled else np.zeros(2, dtype=np.float32)
-            observation, info = self._fresh_observation(residual=physical)
+            if speed_scale_cmd is not None:
+                observation, info = self._fresh_observation(residual=physical, speed_scale=speed_scale_cmd)
+            else:
+                observation, info = self._fresh_observation(residual=physical)
             if getattr(self, 'asymmetric_gate', None) is not None:
                 self.asymmetric_gate.commit(info['asymmetric_gate'])
             if getattr(self, 'obs_history', None) is not None:
@@ -1312,7 +1436,7 @@ class NinoResidualEnv(gym.Env):
                 # Pose không lọc: filtered trùng values, không ghi lặp vào log mới.
                 for sample in [windows['pose']['left_sample'],*windows['pose']['samples']]:
                     sample.pop('filtered',None)
-                if self.weights.get('version') == 'integrated_tracking_vibration_v2':
+                if self.weights.get('version') in INTEGRATED_REWARD_VERSIONS:
                     samples=info.get('control_timing_samples',[])
                     if samples:
                         keys=('velocity_kp','velocity_ki','velocity_kd')
@@ -1321,7 +1445,7 @@ class NinoResidualEnv(gym.Env):
                             for key in (*keys,'derivative_alpha'):
                                 sample.pop(key,None)
             reward_outcome = outcome
-            if self.weights.get('version') == 'integrated_tracking_vibration_v2' and outcome:
+            if self.weights.get('version') in INTEGRATED_REWARD_VERSIONS and outcome:
                 pose_age = now-info['amcl_stamp_s']
                 if not -1e-9 <= pose_age <= self.sensor_processing['pose_max_gap_s']+1e-9:
                     raise SensorWindowError('Terminal AMCL estimate missing/stale/future')
@@ -1335,20 +1459,33 @@ class NinoResidualEnv(gym.Env):
                     amcl_goal_xy_m=xy,amcl_goal_yaw_rad=yaw,
                     terminal_pose_age_s=pose_age)
                 reward_outcome = 'SUCCEEDED' if task['mission_pass'] else 'FAILED'
+            reward_kwargs = dict(integrals=integrals) if integrals is not None else {}
+            if self.weights.get('version') == 'integrated_tracking_vibration_v3':
+                clip_norm = _step_clip_norm(info)
+                reward_kwargs.update(
+                    previous_cross_track=getattr(self, 'previous_cross_track', info['cross_track']),
+                    gate=0.0 if gate_applied is None else gate_applied,
+                    speed_scale=1.0 if speed_scale_cmd is None else speed_scale_cmd,
+                    clip_norm=clip_norm,
+                )
+                info['clip_norm'] = clip_norm
             reward, terms = calculate_reward(
                 self.previous_progress, info['progress'], info['cross_track'], info['heading_error'],
                 np.asarray(info['acceleration']), self.last_action, previous_action, dt, reward_outcome,
-                self.weights, **(dict(integrals=integrals) if integrals is not None else {}))
+                self.weights, **reward_kwargs)
             self.previous_progress = info['progress']
+            self.previous_cross_track = info.get('cross_track', 0.0)
             info.update(outcome=outcome, reward_terms=terms, simulation_time=now-self.start_sim,
                         step_duration=dt,reward_version=self.weights.get('version','legacy_v1'),
-                        action_mode=self.cfg.get('action_mode', 'direct'),
+                        action_mode=action_mode,
                         raw_action=raw_action.tolist(),
                         action=self.last_action.tolist(), commanded_residual=physical.tolist())
             if gate_applied is not None:
                 info.update(asymmetric_gate_applied=gate_applied,
                             commanded_common_nm=common_nm,
                             commanded_diff_nm=diff_nm)
+            if speed_scale_cmd is not None:
+                info['commanded_speed_scale'] = speed_scale_cmd
             info.update(transition_fields(
                 start_sim=self._transition_start_sim, entry_sim=step_entry_sim,
                 reward_start_sim=before, request_sim=action_request_sim,
@@ -1370,6 +1507,8 @@ class NinoResidualEnv(gym.Env):
                 self._write_telemetry(info)
             self.finished = terminated or truncated
             if self.finished:
+                if speed_scale_cmd is not None and hasattr(self.bridge, 'command_speed_scale'):
+                    self.bridge.command_speed_scale(1.0)
                 self.bridge.command([0, 0])
             # now vẫn là mốc sim tiếp theo. Wall lấy sát return, sau reward/log/
             # stop command: outside_step_wall không chứa bookkeeping của step này.
@@ -1391,6 +1530,8 @@ class NinoResidualEnv(gym.Env):
         if not self.context.ok():
             return
         if self.bridge:
+            if hasattr(self.bridge, 'command_speed_scale'):
+                self.bridge.command_speed_scale(1.0)
             self.bridge.command([0, 0])
         if self.goal_handle and self.result_future and not self.result_future.done():
             try:
@@ -1407,6 +1548,9 @@ class NinoResidualEnv(gym.Env):
                     if self.bridge is not None:
                         with self.sync_command_lock:
                             self.sync_physical = None
+                            self.sync_speed_scale = None
+                        if hasattr(self.bridge, 'command_speed_scale'):
+                            self.bridge.command_speed_scale(1.0)
                         self.bridge.command((0., 0.))
                         self._sync_set_phase('stepping', self.bridge.get_clock().now().nanoseconds*1e-9)
                 finally:
@@ -1423,7 +1567,7 @@ class NinoResidualEnv(gym.Env):
                 if getattr(self, 'sync_heartbeat_thread', None) is not None:
                     self.sync_heartbeat_stop.set()
                 with self.sync_command_lock:
-                    self.sync_physical = self.sync_lease = None
+                    self.sync_physical = self.sync_speed_scale = self.sync_lease = None
                 self.sync_transport.unsubscribe('/world/long_hall/stats')
                 if getattr(self, 'sync_stats_topic', None) == '/stats':
                     self.sync_transport.unsubscribe('/stats')
