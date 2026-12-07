@@ -225,8 +225,8 @@ def test_q1_stat_tests_latex_png_and_html_report_render_cleanly(tmp_path):
     )
     md_text = md_path.read_text(encoding='utf-8')
     assert 'Tỷ lệ hoàn thành nhiệm vụ (%)' in md_text
+    assert 'Thời gian hoàn thành tuyến — chỉ lượt đạt (s)' in md_text
     assert 'Giải thích vì sao có đơn vị này' in md_text
-    assert 'N²·m²·s' in md_text
     assert 'S4_combined_extreme' not in md_text
     assert 'reward_v2' not in md_text
 
@@ -242,8 +242,24 @@ def test_q1_stat_tests_latex_png_and_html_report_render_cleanly(tmp_path):
     )
     html_text = html_path.read_text(encoding='utf-8')
     assert 'Protocol Parity Audit' in html_text
-    assert 'Wilcoxon p-value' in html_text
     assert 'Tỷ lệ hoàn thành nhiệm vụ (%)' in html_text
+    assert 'Thời gian hoàn thành tuyến — chỉ lượt đạt (s)' in html_text
     assert 'Giải thích vì sao có đơn vị tương ứng' in html_text
     assert 'S4_combined_extreme' not in html_text
     assert 'reward_v2' not in html_text
+
+
+def test_duration_success_only_filters_failed_episodes():
+    rows = [
+        {'mission_pass_pct': 100.0, 'duration_s': 20.0},
+        {'mission_pass_pct': 0.0, 'duration_s': 8.0},
+        {'mission_pass_pct': 100.0, 'duration_s': 22.0},
+    ]
+    st = q1._aggregate_metrics(rows)
+    assert st['duration_success_s']['mean'] == pytest.approx(21.0, abs=1e-9)
+    assert st['duration_success_s']['n'] == 2
+
+    all_fail = [{'mission_pass_pct': 0.0, 'duration_s': 9.0}]
+    st_fail = q1._aggregate_metrics(all_fail)
+    assert math.isnan(st_fail['duration_success_s']['mean'])
+    assert st_fail['duration_success_s']['n'] == 0

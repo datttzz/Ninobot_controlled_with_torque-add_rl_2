@@ -3,17 +3,17 @@
 \caption{Zero-Shot Out-of-Distribution Robustness Comparison (S1--S3, 30 Episodes/Controller, Synchronized 50 ms Step / 1000 Hz Inner Loop).}
 \label{tab:ood_comparison}
 \setlength{\tabcolsep}{4.5pt}
-\begin{tabular}{lrrrrrrrrrr}
+\begin{tabular}{lrrrrrrr}
 \toprule
-Controller & Pass (\%) & RMSE (cm) & Max CT (cm) & Head. ($^\circ$) & $A_y$ (m/s$^2$) & $A_z$ (m/s$^2$) & Jerk (m/s$^3$) & Time (s) & $\tau_{\text{RMS}}$ (N$\cdot$m) & Slew (\%) \\
+Controller & Pass (\%) & RMSE (cm) & Max CT (cm) & $A_y$ (m/s$^2$) & $A_z$ (m/s$^2$) & Time$^*$ (s) & Speed (m/s) \\
 \midrule
-PID & 36.7 & 8.75 $\pm$ 4.30 & 20.13 & 4.37 & 3.05 & 5.38 & 239.8 & 13.29 & \textbf{0.54} & 48.7 \\
-LQR / LQI & 66.7 & 6.48 $\pm$ 4.22 & 14.93 & 3.97 & 3.39 & 4.97 & 222.8 & 16.22 & 0.55 & 63.4 \\
-SMC (ISMC) & 43.3 & 8.64 $\pm$ 4.61 & 20.93 & 6.02 & 3.15 & 4.79 & 210.3 & 13.21 & 0.56 & 66.7 \\
-Classical LADRC & 36.7 & 8.54 $\pm$ 4.52 & 21.05 & 4.37 & \textbf{2.54} & \textbf{4.49} & \textbf{192.9} & \textbf{12.77} & 0.55 & \textbf{47.0} \\
-Pure Dec-LADRC & 73.3 & 6.23 $\pm$ 3.18 & 14.90 & \textbf{3.91} & 3.24 & 4.91 & 215.1 & 17.04 & 0.56 & 67.5 \\
-Dec-LADRC + SAC (Speed-Only) & 63.3 & 6.73 $\pm$ 3.80 & 16.55 & 4.15 & 3.19 & 5.21 & 228.7 & 17.30 & 0.56 & 67.3 \\
-\textbf{Dec-LADRC + SAC v3 (Ours)} & \textbf{83.3} & \textbf{4.83 $\pm$ 2.44} & \textbf{12.18} & 5.21 & 3.07 & 4.70 & 207.1 & 18.93 & 0.55 & 67.6 \\
+PID & 36.7 & 8.75 $\pm$ 4.30 & 20.13 & 3.05 & 5.38 & 17.51 & 0.557 \\
+LQR / LQI & 66.7 & 6.48 $\pm$ 4.22 & 14.93 & 3.39 & 4.97 & 18.94 & 0.565 \\
+SMC (ISMC) & 43.3 & 8.64 $\pm$ 4.61 & 20.93 & 3.15 & 4.79 & 18.09 & 0.565 \\
+Classical LADRC & 36.7 & 8.54 $\pm$ 4.52 & 21.05 & \textbf{2.54} & \textbf{4.49} & \textbf{17.37} & 0.559 \\
+Pure Dec-LADRC & 73.3 & 6.23 $\pm$ 3.18 & 14.90 & 3.24 & 4.91 & 19.30 & \textbf{0.566} \\
+Dec-LADRC + SAC (Speed-Only) & 63.3 & 6.73 $\pm$ 3.80 & 16.55 & 3.19 & 5.21 & 19.42 & 0.557 \\
+\textbf{Dec-LADRC + SAC v3 (Ours)} & \textbf{83.3} & \textbf{4.83 $\pm$ 2.44} & \textbf{12.18} & 3.07 & 4.70 & 20.34 & 0.550 \\
 \bottomrule
 \end{tabular}
 \end{table*}

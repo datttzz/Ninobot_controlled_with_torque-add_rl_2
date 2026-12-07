@@ -271,6 +271,7 @@ Q1_METRIC_KEYS: tuple[str, ...] = (
     'az_rms',
     'jerk_rms',
     'duration_s',
+    'duration_success_s',
     'avg_speed_m_s',
     'speed_scale_mean',
     'torque_rms_nm',
@@ -289,6 +290,7 @@ LOWER_IS_BETTER: set[str] = {
     'az_rms',
     'jerk_rms',
     'duration_s',
+    'duration_success_s',
     'torque_rms_nm',
     'torque_l2_energy',
     'slew_pct',
@@ -629,7 +631,16 @@ def run_q1_cell(
 def _aggregate_metrics(rows: list[dict]) -> dict:
     out = {}
     for k in Q1_METRIC_KEYS:
-        vals = [float(r[k]) for r in rows if k in r and math.isfinite(float(r[k]))]
+        if k == 'duration_success_s':
+            vals = [
+                float(r['duration_s'])
+                for r in rows
+                if 'duration_s' in r
+                and float(r.get('mission_pass_pct', 0.0)) == 100.0
+                and math.isfinite(float(r['duration_s']))
+            ]
+        else:
+            vals = [float(r[k]) for r in rows if k in r and math.isfinite(float(r[k]))]
         if vals:
             q25, q75 = np.percentile(vals, [25.0, 75.0])
             out[k] = dict(
@@ -741,83 +752,416 @@ def compute_stat_tests(
     return results
 
 
+CTRL_MARKERS: tuple[str, ...] = ('o', 's', '^', 'D', 'v', 'P', '*')
+CTRL_LINESTYLES: tuple[str, ...] = ('--', '-.', ':', '--', '-.', '--', '-')
+
+
 def render_group_png(
     out_path: Path,
     summary_by_scenario: dict,
     scenarios: tuple[Q1ScenarioSpec, ...],
     controllers: tuple[Q1ControllerSpec, ...],
     suptitle: str,
+    overall_summary: Optional[dict] = None,
 ) -> Path:
+    """Render ultra-clean horizontal bar charts (4x2 grid) with direct value labels — zero legend hunting."""
     plt.rcParams.update({
         'font.family': 'DejaVu Sans',
         'axes.spines.top': False,
         'axes.spines.right': False,
-        'axes.titlesize': 10.5,
-        'axes.labelsize': 9.2,
+        'axes.titlesize': 9.6,
+        'axes.labelsize': 9.0,
         'xtick.labelsize': 8.5,
-        'ytick.labelsize': 8.3,
+        'ytick.labelsize': 9.0,
     })
-    fig, axes = plt.subplots(2, 2, figsize=(14.5, 9.2), dpi=300)
-    x = np.arange(len(scenarios))
-    n_ctrl = len(controllers)
-    bar_w = 0.82 / n_ctrl
-    short_labels = [sc.short_label for sc in scenarios]
+    fig, axes = plt.subplots(4, 2, figsize=(15.0, 13.8), dpi=300)
+    y = np.arange(len(controllers), dtype=float)
+    ctrl_labels = [c.label for c in controllers]
 
     chart_specs = (
-        (axes[0, 0], 'mission_pass_pct', 'Tỷ lệ hoàn thành nhiệm vụ (%) — càng cao càng tốt', '%', 0, False),
-        (axes[0, 1], 'amcl_rmse_cm', 'Sai số bám ngang hiệu dụng (cm) — càng thấp càng tốt', 'cm', 2, True),
-        (axes[1, 0], 'az_rms', 'Gia tốc rung đứng hiệu dụng Az (m/s²) — càng thấp càng tốt', 'm/s²', 2, True),
-        (axes[1, 1], 'jerk_rms', 'Độ giật đứng hiệu dụng (m/s³) — càng thấp càng tốt', 'm/s³', 1, True),
+        (axes[0, 0], 'mission_pass_pct', 'Tỷ lệ hoàn thành nhiệm vụ (%) — cao hơn tốt', '%', 1),
+        (axes[0, 1], 'amcl_rmse_cm', 'Sai số bám ngang — RMSE (cm) — thấp hơn tốt', 'cm', 2),
+        (axes[1, 0], 'amcl_max_cm', 'Độ lệch ngang cực đại (cm) — thấp hơn tốt', 'cm', 2),
+        (axes[1, 1], 'ay_rms', 'Gia tốc rung ngang Ay (m/s²) — thấp hơn tốt', 'm/s²', 2),
+        (axes[2, 0], 'az_rms', 'Gia tốc rung đứng Az (m/s²) — thấp hơn tốt', 'm/s²', 2),
+        (axes[2, 1], 'duration_success_s', 'Thời gian hoàn thành — chỉ lượt đạt (s) — thấp hơn tốt', 's', 2),
+        (axes[3, 0], 'avg_speed_m_s', 'Vận tốc trung bình thực tế (m/s)', 'm/s', 3),
     )
 
-    legend_handles = legend_labels = None
-    for ax, key, title, ylabel, dec, show_err in chart_specs:
-        max_top = 0.0
-        for idx, ctrl in enumerate(controllers):
-            means = [summary_by_scenario[sc.key][ctrl.key][key]['mean'] for sc in scenarios]
-            stds = [summary_by_scenario[sc.key][ctrl.key][key]['std'] for sc in scenarios]
-            clean_m = [m if math.isfinite(m) else 0.0 for m in means]
-            clean_s = [s if math.isfinite(s) else 0.0 for s in stds]
-            offsets = x + (idx - 0.5 * (n_ctrl - 1)) * bar_w
-            ax.bar(
-                offsets,
-                clean_m,
-                width=bar_w * 0.90,
-                yerr=clean_s if show_err else None,
-                capsize=2.0,
-                error_kw={'elinewidth': 0.8, 'alpha': 0.75},
-                label=ctrl.label,
-                color=ctrl.color,
-                alpha=0.92,
-            )
-            for m, s in zip(clean_m, clean_s if show_err else [0.0] * len(clean_m)):
-                max_top = max(max_top, m + s)
+    for ax, key, title, unit, dec in chart_specs:
+        means = []
+        counts = []
+        for ctrl in controllers:
+            if overall_summary is not None and ctrl.key in overall_summary and key in overall_summary[ctrl.key]:
+                st = overall_summary[ctrl.key][key]
+                means.append(st['mean'])
+                counts.append(st.get('n', 0))
+            else:
+                vals = [
+                    summary_by_scenario[sc.key][ctrl.key][key]['mean']
+                    for sc in scenarios
+                    if math.isfinite(summary_by_scenario[sc.key][ctrl.key][key]['mean'])
+                ]
+                means.append(float(mean(vals)) if vals else float('nan'))
+                counts.append(sum(summary_by_scenario[sc.key][ctrl.key][key].get('n', 0) for sc in scenarios))
 
-        ax.set_title(title, fontweight='bold', pad=8)
-        ax.set_xticks(x)
-        ax.set_xticklabels(short_labels)
-        ax.set_ylabel(ylabel)
-        ax.grid(axis='y', alpha=0.25, linestyle='--')
-        ax.set_axisbelow(True)
+        finite_vals = [v for v in means if math.isfinite(v)]
+        best_val = (min(finite_vals) if key in LOWER_IS_BETTER else max(finite_vals)) if finite_vals else float('nan')
+        max_val = max(finite_vals) if finite_vals else 1.0
+
+        bar_colors = []
+        edge_colors = []
+        for ctrl in controllers:
+            if ctrl.key == PROPOSED_KEY:
+                bar_colors.append('#15803d')
+                edge_colors.append('#14532d')
+            elif ctrl.key == 'PURE_DEC_LADRC':
+                bar_colors.append('#64748b')
+                edge_colors.append('#475569')
+            elif ctrl.key == 'SAC_SPEED_ONLY':
+                bar_colors.append('#0d9488')
+                edge_colors.append('#0f766e')
+            elif ctrl.key == 'LQR':
+                bar_colors.append('#38bdf8')
+                edge_colors.append('#0284c7')
+            else:
+                bar_colors.append('#cbd5e1')
+                edge_colors.append('#94a3b8')
+
+        clean_means = [v if math.isfinite(v) else 0.0 for v in means]
+        bars = ax.barh(
+            y,
+            clean_means,
+            height=0.64,
+            color=bar_colors,
+            edgecolor=edge_colors,
+            linewidth=1.1,
+            alpha=0.95,
+        )
+
+        # Direct value labels at the end of each horizontal bar
         if key == 'mission_pass_pct':
-            ax.set_ylim(0, 118)
+            x_lim = 122.0
+            pad = 1.6
+        elif key == 'avg_speed_m_s':
+            x_lim = max_val * 1.24
+            pad = max_val * 0.015
+        elif key == 'duration_success_s':
+            x_lim = max_val * 1.34
+            pad = max_val * 0.015
         else:
-            ax.set_ylim(0, max(1.0, max_top * 1.18))
-        if legend_handles is None:
+            x_lim = max_val * 1.26
+            pad = max_val * 0.018
+
+        for idx, (bar, val, n_cnt, ctrl) in enumerate(zip(bars, means, counts, controllers)):
+            y_pos = bar.get_y() + bar.get_height() / 2.0
+            if not math.isfinite(val):
+                ax.text(pad, y_pos, '— (0 đạt)', va='center', ha='left', fontsize=8.5, color='#64748b')
+                continue
+            is_best = math.isfinite(best_val) and math.isclose(val, best_val, rel_tol=1e-6, abs_tol=1e-6)
+            val_txt = fmt_vi(val, dec)
+            if key == 'mission_pass_pct':
+                lbl_txt = f'{val_txt}%'
+            elif key == 'duration_success_s':
+                lbl_txt = f'{val_txt} s (n={n_cnt})'
+            else:
+                lbl_txt = f'{val_txt} {unit}'
+            if is_best:
+                lbl_txt += ' ★'
+            ax.text(
+                val + pad,
+                y_pos,
+                lbl_txt,
+                va='center',
+                ha='left',
+                fontsize=8.8 if (is_best or ctrl.key == PROPOSED_KEY) else 8.4,
+                fontweight='bold' if (is_best or ctrl.key == PROPOSED_KEY) else 'normal',
+                color='#14532d' if ctrl.key == PROPOSED_KEY else ('#0f172a' if is_best else '#334155'),
+            )
+
+        ax.set_yticks(y)
+        ax.set_yticklabels(ctrl_labels)
+        # Bold the proposed controller label on Y-axis
+        for tick_lbl, ctrl in zip(ax.get_yticklabels(), controllers):
+            if ctrl.key == PROPOSED_KEY:
+                tick_lbl.set_fontweight('bold')
+                tick_lbl.set_color('#14532d')
+        ax.invert_yaxis()
+        ax.set_xlim(0.0, max(1.0, x_lim))
+        ax.set_title(title, fontweight='bold', pad=8, loc='left')
+        ax.grid(axis='x', alpha=0.25, linestyle='--')
+        ax.set_axisbelow(True)
+
+    # Dedicated reading guide box in axes[3, 1]
+    note_ax = axes[3, 1]
+    note_ax.axis('off')
+    guide_text = (
+        'HƯỚNG DẪN ĐỌC NHANH BIỂU ĐỒ\n'
+        '─────────────────────────────\n'
+        '• Thanh XANH LÁ ĐẬM: Bộ điều khiển đề xuất\n'
+        '  Dec-LADRC + SAC v3 (Opt1 100K).\n'
+        '• Dấu sao (★): Giá trị tốt nhất ở chỉ số đó.\n'
+        '• Thời gian hoàn thành tuyến: chỉ tính trên\n'
+        '  các lượt hoàn thành hết tuyến (n lượt đạt),\n'
+        '  loại bỏ các lượt trượt bị ngắt sớm.\n'
+        '• Các bộ nền cổ điển (PID, SMC, LADRC wc=30)\n'
+        '  được tô màu xám dịu để dễ đối chiếu trực tiếp.'
+    )
+    note_ax.text(
+        0.04,
+        0.52,
+        guide_text,
+        va='center',
+        ha='left',
+        fontsize=9.4,
+        color='#1e293b',
+        linespacing=1.55,
+        bbox=dict(boxstyle='round,pad=0.9', facecolor='#f8fafc', edgecolor='#cbd5e1', linewidth=1.2),
+    )
+
+    fig.suptitle(suptitle, fontsize=13.0, fontweight='bold', y=0.992)
+    fig.tight_layout(rect=(0.0, 0.0, 0.99, 0.972))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f'.{out_path.name}.tmp.{os.getpid()}.png')
+    fig.savefig(tmp_path, dpi=300, format='png')
+    plt.close(fig)
+    os.replace(tmp_path, out_path)
+    return out_path
+
+
+def render_scenario_heatmap_png(
+    out_path: Path,
+    summary_by_scenario: dict,
+    scenarios: tuple[Q1ScenarioSpec, ...],
+    controllers: tuple[Q1ControllerSpec, ...],
+) -> Path:
+    """Render a 2x2 color-coded matrix (controllers x all scenarios) for instant per-map comparison."""
+    plt.rcParams.update({
+        'font.family': 'DejaVu Sans',
+        'axes.titlesize': 9.8,
+        'xtick.labelsize': 8.2,
+        'ytick.labelsize': 8.8,
+    })
+    fig, axes = plt.subplots(2, 2, figsize=(16.2, 9.8), dpi=300)
+    ctrl_labels = [c.label for c in controllers]
+    compact_sc_map = {
+        'ID1_long_hall': 'ID1:\nCáp chéo',
+        'ID2_ramp_7cm': 'ID2:\nDốc 7cm',
+        'ID3_pothole_2cm': 'ID3:\nỔ gà 2cm',
+        'S1_payload_heavy_asym': 'S1 (OOD):\nTải +3kg',
+        'S2_slippery_ramp': 'S2 (OOD):\nDốc trơn',
+        'S3_unseen_cables_ood': 'S3 (OOD):\n15 cáp',
+    }
+    sc_labels = [compact_sc_map.get(sc.key, sc.short_label) for sc in scenarios]
+
+    specs = (
+        (axes[0, 0], 'mission_pass_pct', 'Tỷ lệ hoàn thành nhiệm vụ (%) — xanh đậm = cao nhất', 0, False),
+        (axes[0, 1], 'amcl_rmse_cm', 'Sai số bám ngang — RMSE (cm) — xanh đậm = thấp nhất', 2, True),
+        (axes[1, 0], 'amcl_max_cm', 'Độ lệch ngang cực đại (cm) — xanh đậm = thấp nhất', 2, True),
+        (axes[1, 1], 'az_rms', 'Gia tốc rung đứng Az (m/s²) — xanh đậm = thấp nhất', 2, True),
+    )
+
+    cmap = plt.get_cmap('RdYlGn')
+    for ax, key, title, dec, lower_better in specs:
+        mat = np.full((len(controllers), len(scenarios)), np.nan, dtype=float)
+        norm_mat = np.full_like(mat, 0.5)
+        for j, sc in enumerate(scenarios):
+            col_vals = [summary_by_scenario[sc.key][c.key][key]['mean'] for c in controllers]
+            for i, v in enumerate(col_vals):
+                mat[i, j] = v
+            finite = [v for v in col_vals if math.isfinite(v)]
+            if finite:
+                lo, hi = min(finite), max(finite)
+                for i, v in enumerate(col_vals):
+                    if not math.isfinite(v):
+                        norm_mat[i, j] = 0.5
+                    elif math.isclose(hi, lo, abs_tol=1e-9):
+                        norm_mat[i, j] = 0.85
+                    else:
+                        t = (v - lo) / (hi - lo)
+                        norm_mat[i, j] = (1.0 - t) if lower_better else t
+
+        ax.imshow(norm_mat, cmap=cmap, vmin=0.0, vmax=1.0, aspect='auto', alpha=0.82)
+
+        # Annotate every cell clearly
+        for j, sc in enumerate(scenarios):
+            col_finite = [mat[i, j] for i in range(len(controllers)) if math.isfinite(mat[i, j])]
+            best = (min(col_finite) if lower_better else max(col_finite)) if col_finite else float('nan')
+            for i in range(len(controllers)):
+                v = mat[i, j]
+                txt = fmt_vi(v, dec) if math.isfinite(v) else '—'
+                is_best = math.isfinite(v) and math.isfinite(best) and math.isclose(v, best, rel_tol=1e-6, abs_tol=1e-6)
+                if is_best:
+                    txt = f'{txt} ★'
+                bg_score = norm_mat[i, j]
+                txt_color = '#ffffff' if (bg_score < 0.22 or bg_score > 0.85) else '#0f172a'
+                ax.text(
+                    j, i, txt,
+                    ha='center', va='center',
+                    fontsize=8.6,
+                    fontweight='bold' if (is_best or controllers[i].key == PROPOSED_KEY) else 'normal',
+                    color=txt_color,
+                )
+
+        # Divider separating In-Distribution (ID1-ID3) and OOD (S1-S3)
+        n_id = sum(1 for sc in scenarios if sc.group == 'in_distribution')
+        if 0 < n_id < len(scenarios):
+            ax.axvline(n_id - 0.5, color='#0f172a', linewidth=2.0)
+
+        ax.set_xticks(np.arange(len(scenarios)))
+        ax.set_xticklabels(sc_labels)
+        ax.set_yticks(np.arange(len(controllers)))
+        ax.set_yticklabels(ctrl_labels)
+        for tick_lbl, ctrl in zip(ax.get_yticklabels(), controllers):
+            if ctrl.key == PROPOSED_KEY:
+                tick_lbl.set_fontweight('bold')
+                tick_lbl.set_color('#14532d')
+        ax.set_xticks(np.arange(-0.5, len(scenarios), 1), minor=True)
+        ax.set_yticks(np.arange(-0.5, len(controllers), 1), minor=True)
+        ax.grid(which='minor', color='#ffffff', linestyle='-', linewidth=1.6)
+        ax.tick_params(which='minor', bottom=False, left=False)
+        ax.set_title(title, fontweight='bold', pad=8)
+
+    fig.suptitle(
+        'Bản đồ nhiệt so sánh chi tiết 7 bộ điều khiển trên từng địa hình (Trái: Huấn luyện ID1–ID3 | Phải: OOD S1–S3)',
+        fontsize=12.6,
+        fontweight='bold',
+        y=0.985,
+    )
+    fig.tight_layout(rect=(0.0, 0.0, 0.99, 0.952))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f'.{out_path.name}.tmp.{os.getpid()}.png')
+    fig.savefig(tmp_path, dpi=300, format='png')
+    plt.close(fig)
+    os.replace(tmp_path, out_path)
+    return out_path
+
+
+def render_trajectories_png(
+    out_path: Path,
+    manifest: dict,
+    scenarios: tuple[Q1ScenarioSpec, ...],
+    controllers: tuple[Q1ControllerSpec, ...],
+) -> Optional[Path]:
+    """Render mean robot trajectory paths y(x) across scenarios against the ±20 cm safety corridor."""
+    if not manifest:
+        return None
+    x_grid = np.linspace(0.0, 11.0, 221)
+    n_sc = len(scenarios)
+    ncols = 3 if n_sc >= 3 else max(1, n_sc)
+    nrows = math.ceil(n_sc / ncols)
+
+    plt.rcParams.update({
+        'font.family': 'DejaVu Sans',
+        'axes.spines.top': False,
+        'axes.spines.right': False,
+        'axes.titlesize': 10.0,
+        'axes.labelsize': 8.8,
+        'xtick.labelsize': 8.2,
+        'ytick.labelsize': 8.2,
+    })
+    fig, axes = plt.subplots(nrows, ncols, figsize=(15.0, 4.4 * nrows + 0.9), dpi=300, squeeze=False)
+    flat_axes = [axes[r, c] for r in range(nrows) for c in range(ncols)]
+
+    legend_handles = legend_labels = None
+    any_plotted = False
+
+    for sc_idx, sc in enumerate(scenarios):
+        ax = flat_axes[sc_idx]
+        ax.axhline(0.0, color='#0f172a', linestyle='--', linewidth=1.0, alpha=0.65, label='Quỹ đạo tham chiếu (y = 0)' if sc_idx == 0 else None)
+        ax.axhline(20.0, color='#dc2626', linestyle=':', linewidth=1.1, alpha=0.75, label='Biên hành lang an toàn (±20 cm)' if sc_idx == 0 else None)
+        ax.axhline(-20.0, color='#dc2626', linestyle=':', linewidth=1.1, alpha=0.75)
+
+        for idx, ctrl in enumerate(controllers):
+            run_dir_str = manifest.get(sc.key, {}).get(ctrl.key)
+            if not run_dir_str:
+                continue
+            files = sorted(Path(run_dir_str).glob('episode_*/steps.jsonl'))
+            if not files:
+                continue
+
+            interp_ys = []
+            for f in files:
+                xs_ep, ys_ep = [], []
+                with f.open(encoding='utf-8') as fh:
+                    for line in fh:
+                        row = json.loads(line)
+                        ax_val = row.get('amcl_x')
+                        ay_val = row.get('amcl_y')
+                        if ax_val is not None and ay_val is not None and math.isfinite(ax_val) and math.isfinite(ay_val):
+                            xs_ep.append(float(ax_val))
+                            ys_ep.append(float(ay_val) * 100.0)
+                if len(xs_ep) < 5:
+                    continue
+                xs_arr = np.asarray(xs_ep, dtype=float)
+                ys_arr = np.asarray(ys_ep, dtype=float)
+                # Ensure monotonic increasing x for interpolation
+                order = np.argsort(xs_arr)
+                xs_s, ys_s = xs_arr[order], ys_arr[order]
+                x_min, x_max = float(xs_s[0]), float(xs_s[-1])
+                y_grid = np.full_like(x_grid, np.nan)
+                mask = (x_grid >= x_min) & (x_grid <= x_max)
+                if np.any(mask):
+                    y_grid[mask] = np.interp(x_grid[mask], xs_s, ys_s)
+                    interp_ys.append(y_grid)
+
+            if not interp_ys:
+                continue
+            mat = np.vstack(interp_ys)
+            valid_counts = np.sum(np.isfinite(mat), axis=0)
+            min_req = min(2, len(interp_ys))
+            good = valid_counts >= min_req
+            if not np.any(good):
+                continue
+
+            mean_y = np.full_like(x_grid, np.nan)
+            mean_y[good] = np.nanmean(mat[:, good], axis=0)
+
+            is_prop = (ctrl.key == PROPOSED_KEY)
+            ls = '-' if is_prop else CTRL_LINESTYLES[idx % len(CTRL_LINESTYLES)]
+            lw = 2.4 if is_prop else 1.35
+            zorder = 10 if is_prop else 3 + idx * 0.2
+            ax.plot(
+                x_grid[good],
+                mean_y[good],
+                linestyle=ls,
+                linewidth=lw,
+                color=ctrl.color,
+                label=ctrl.label if sc_idx == 0 else None,
+                alpha=0.98 if is_prop else 0.78,
+                zorder=zorder,
+            )
+            any_plotted = True
+
+        ax.set_title(sc.title, fontweight='bold', pad=6)
+        ax.set_xlabel('Quãng đường dọc x (m)')
+        ax.set_ylabel('Độ lệch ngang y (cm)')
+        ax.set_xlim(0.0, 11.2)
+        ax.set_ylim(-25.0, 25.0)
+        ax.grid(True, alpha=0.22, linestyle='--')
+        ax.set_axisbelow(True)
+        if sc_idx == 0:
             legend_handles, legend_labels = ax.get_legend_handles_labels()
 
-    fig.suptitle(suptitle, fontsize=12.5, fontweight='bold', y=0.985)
+    for extra_idx in range(n_sc, len(flat_axes)):
+        flat_axes[extra_idx].axis('off')
+
+    if not any_plotted:
+        plt.close(fig)
+        return None
+
+    fig.suptitle('Đồ thị quỹ đạo đường đi trung bình y(x) của 7 bộ điều khiển trên 6 kịch bản', fontsize=12.8, fontweight='bold', y=0.992)
     if legend_handles:
         fig.legend(
             legend_handles,
             legend_labels,
             loc='upper center',
-            bbox_to_anchor=(0.5, 0.945),
-            ncol=min(4, len(controllers)),
+            bbox_to_anchor=(0.5, 0.956),
+            ncol=3,
             frameon=False,
             fontsize=8.6,
         )
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.89))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(f'.{out_path.name}.tmp.{os.getpid()}.png')
     fig.savefig(tmp_path, dpi=300, format='png')
@@ -832,18 +1176,15 @@ def render_latex_table(
     caption: str,
     label: str,
 ) -> str:
-    """Export IEEE/Elsevier booktabs LaTeX table using strictly objective physical metrics."""
+    """Export IEEE/Elsevier booktabs LaTeX table using the 7 selected physical metrics."""
     cols = [
         ('mission_pass_pct', 'Pass (\\%)', 1, False),
         ('amcl_rmse_cm', 'RMSE (cm)', 2, True),
         ('amcl_max_cm', 'Max CT (cm)', 2, False),
-        ('heading_rmse_deg', 'Head. ($^\\circ$)', 2, False),
         ('ay_rms', '$A_y$ (m/s$^2$)', 2, False),
         ('az_rms', '$A_z$ (m/s$^2$)', 2, False),
-        ('jerk_rms', 'Jerk (m/s$^3$)', 1, False),
-        ('duration_s', 'Time (s)', 2, False),
-        ('torque_rms_nm', '$\\tau_{\\text{RMS}}$ (N$\\cdot$m)', 2, False),
-        ('slew_pct', 'Slew (\\%)', 1, False),
+        ('duration_success_s', 'Time$^*$ (s)', 2, False),
+        ('avg_speed_m_s', 'Speed (m/s)', 3, False),
     ]
 
     best_by_col: dict[str, float] = {}
@@ -1020,15 +1361,16 @@ def build_q1_reports(
         )
         write_text_atomic(out_dir / 'q1_table_ood.tex', tex_ood)
 
-    # 5. 300-DPI PNG figures (tiêu đề tiếng Việt)
-    png_id = png_ood = None
+    # 5. 300-DPI PNG figures: Horizontal bar charts + per-scenario heatmap + trajectory paths
+    png_id = png_ood = png_heat = png_traj = None
     if in_dist_scenarios:
         png_id = render_group_png(
             out_dir / 'q1_indist_comparison.png',
             summary['by_scenario'],
             in_dist_scenarios,
             controllers,
-            f'So sánh trên 3 địa hình huấn luyện ({episodes_expected} lượt/map, đồng bộ bước 50 ms)',
+            f'Tổng hợp 7 chỉ số trên 3 địa hình huấn luyện ({episodes_expected * len(in_dist_scenarios)} lượt/bộ, đồng bộ bước 50 ms)',
+            overall_summary=summary['overall_in_dist'],
         )
     if ood_scenarios:
         png_ood = render_group_png(
@@ -1036,10 +1378,23 @@ def build_q1_reports(
             summary['by_scenario'],
             ood_scenarios,
             controllers,
-            f'So sánh độ bền ngoài phân phối OOD: S1–S3 ({episodes_expected} lượt/kịch bản, đồng bộ bước 50 ms)',
+            f'Tổng hợp 7 chỉ số ngoài phân phối OOD: S1–S3 ({episodes_expected * len(ood_scenarios)} lượt/bộ, đồng bộ bước 50 ms)',
+            overall_summary=summary['overall_ood'],
         )
+    png_heat = render_scenario_heatmap_png(
+        out_dir / 'q1_scenario_heatmap.png',
+        summary['by_scenario'],
+        scenarios,
+        controllers,
+    )
+    png_traj = render_trajectories_png(
+        out_dir / 'q1_trajectories_xy.png',
+        manifest=manifest,
+        scenarios=scenarios,
+        controllers=controllers,
+    )
 
-    # 6. Báo cáo Markdown bảng (100% tiếng Việt + phụ lục công thức & giải thích đơn vị)
+    # 6. Báo cáo Markdown gọn (đúng 7 chỉ số + phụ lục công thức & giải thích đơn vị)
     _write_q1_markdown_report(
         out_dir=out_dir,
         summary=summary,
@@ -1049,7 +1404,7 @@ def build_q1_reports(
         episodes_expected=episodes_expected,
     )
 
-    # 7. Báo cáo HTML độc lập (100% tiếng Việt, không có reward_v2 / RewV2)
+    # 7. Báo cáo HTML độc lập (biểu đồ thanh ngang + bản đồ nhiệt từng địa hình + quỹ đạo đường đi + 2 bảng 7 chỉ số)
     return _write_q1_html_report(
         out_dir=out_dir,
         summary=summary,
@@ -1058,6 +1413,8 @@ def build_q1_reports(
         controllers=controllers,
         png_id=png_id,
         png_ood=png_ood,
+        png_heat=png_heat,
+        png_traj=png_traj,
         episodes_expected=episodes_expected,
     )
 
@@ -1065,19 +1422,11 @@ def build_q1_reports(
 VI_TABLE_METRICS: tuple[tuple[str, str, int, bool], ...] = (
     ('Tỷ lệ hoàn thành nhiệm vụ (%)', 'mission_pass_pct', 1, False),
     ('Sai số bám ngang hiệu dụng — RMSE (cm)', 'amcl_rmse_cm', 2, True),
-    ('Sai số bám ngang phân vị 95 — P95 (cm)', 'amcl_p95_cm', 2, True),
     ('Độ lệch ngang cực đại (cm)', 'amcl_max_cm', 2, True),
-    ('Sai số góc hướng hiệu dụng (°)', 'heading_rmse_deg', 2, True),
     ('Gia tốc rung ngang hiệu dụng Ay (m/s²)', 'ay_rms', 2, True),
     ('Gia tốc rung đứng hiệu dụng Az (m/s²)', 'az_rms', 2, True),
-    ('Độ giật đứng hiệu dụng — Jerk (m/s³)', 'jerk_rms', 1, True),
-    ('Thời gian hoàn thành tuyến (s)', 'duration_s', 2, True),
+    ('Thời gian hoàn thành tuyến — chỉ lượt đạt (s)', 'duration_success_s', 2, True),
     ('Vận tốc trung bình thực tế (m/s)', 'avg_speed_m_s', 3, True),
-    ('Hệ số điều chỉnh tốc độ trung bình', 'speed_scale_mean', 3, False),
-    ('Mô-men bánh xe hiệu dụng (N·m)', 'torque_rms_nm', 3, True),
-    ('Chỉ số năng lượng điều khiển bậc hai (N²·m²·s)', 'torque_l2_energy', 2, True),
-    ('Tỷ lệ chạm giới hạn tốc độ biến thiên mô-men (%)', 'slew_pct', 1, True),
-    ('Tỷ lệ bão hòa mô-men điều khiển (%)', 'sat_pct', 1, True),
 )
 
 VI_METRIC_LABEL_BY_KEY: dict[str, str] = {k: lbl for lbl, k, _, _ in VI_TABLE_METRICS}
@@ -1096,22 +1445,10 @@ VI_METRIC_EXPLANATIONS: tuple[tuple[str, str, str, str], ...] = (
         'Sai số gốc đo theo chuẩn ROS là mét (m); bình phương rồi lấy căn bậc hai giữ nguyên thứ nguyên chiều dài (m), sau đó nhân 100 để đổi sang centimet (cm) cho dễ đọc ở thang sai số vài cm.',
     ),
     (
-        'Sai số bám ngang phân vị 95 (P95)',
-        'cm',
-        'e_P95 = 100 × Q_0,95(|e_y,k|; trọng số Δt_k): giá trị mà 95% tổng thời gian chạy độ lệch ngang tuyệt đối không vượt quá ngưỡng này.',
-        'Cùng thứ nguyên chiều dài với độ lệch ngang |e_y| (m), quy đổi sang cm (×100) để đồng nhất thang đo với sai số hiệu dụng và cực đại.',
-    ),
-    (
         'Độ lệch ngang cực đại',
         'cm',
         'e_max = 100 × max_k |e_y,k| trong toàn bộ lượt chạy (sau đó lấy trung bình trên các seed).',
         'Thứ nguyên chiều dài quy đổi từ m sang cm (×100), dùng để kiểm chứng trực tiếp khoảng cách an toàn so với ngưỡng cắt hành lang 20 cm (0,20 m).',
-    ),
-    (
-        'Sai số góc hướng hiệu dụng',
-        '° (độ)',
-        'ψ_RMSE = (180/π) × sqrt( Σ (Δψ_k² · Δt_k) / Σ Δt_k ), với Δψ_k là góc lệch hướng chuẩn hóa về [-π, π] rad giữa hướng robot (AMCL) và tiếp tuyến quỹ đạo tham chiếu.',
-        'Sai số góc trong ROS có đơn vị radian (rad); sau khi tính căn bậc hai trung bình bình phương theo thời gian vẫn giữ thứ nguyên góc, rồi nhân 180/π để đổi sang độ (°) giúp trực quan hóa độ lệch hướng thân xe.',
     ),
     (
         'Gia tốc rung ngang hiệu dụng (Ay)',
@@ -1126,16 +1463,10 @@ VI_METRIC_EXPLANATIONS: tuple[tuple[str, str, str, str], ...] = (
         'Là đạo hàm bậc hai của dịch chuyển thẳng đứng (d²z/dt²), có đơn vị SI là m/s²; dùng chuẩn ISO 2631 để định lượng cường độ xóc khi xe vượt gờ cáp, dốc và ổ gà.',
     ),
     (
-        'Độ giật đứng hiệu dụng (Jerk)',
-        'm/s³',
-        'J_k = (a_z(t_{k+1}) - a_z(t_k)) / (t_{k+1} - t_k) với 10⁻⁴ s < Δt_k ≤ 0,10 s; sau đó tính RMS theo trọng số thời gian: J_RMS = sqrt( Σ (J_k² · Δt_k) / Σ Δt_k ).',
-        'Độ giật là tốc độ thay đổi của gia tốc theo thời gian (da_z/dt = d³z/dt³). Chia đơn vị gia tốc (m/s²) cho thời gian (s) cho ra đơn vị mét trên giây lập phương (m/s³).',
-    ),
-    (
-        'Thời gian hoàn thành tuyến',
+        'Thời gian hoàn thành tuyến (chỉ lượt đạt)',
         's (giây)',
-        'T_hoàn_thành = t_sim(cuối lượt) trích xuất từ đồng hồ mô phỏng Gazebo tại thời điểm kết thúc lượt chạy.',
-        'Đo khoảng thời gian vật lý di chuyển hết tuyến đường 11 m (đơn vị SI cơ bản là giây — s), dùng để kiểm tra xem việc giảm tốc cục bộ có làm xe chậm đáng kể hay không.',
+        'T_đạt = mean{ t_sim(cuối lượt) | mission_pass = Đạt }: chỉ lọc và tính trung bình ± độ lệch chuẩn trên các lượt hoàn thành hết tuyến 11 m, loại bỏ hoàn toàn các lượt thất bại/dừng sớm để so sánh công bằng.',
+        'Đo khoảng thời gian vật lý di chuyển hết tuyến đường 11 m (đơn vị SI cơ bản là giây — s), giúp đánh giá chính xác liệu việc giảm tốc cục bộ có làm xe chậm đáng kể hay không.',
     ),
     (
         'Vận tốc trung bình thực tế',
@@ -1143,43 +1474,20 @@ VI_METRIC_EXPLANATIONS: tuple[tuple[str, str, str, str], ...] = (
         'v_k = (r/2)·(ω_L,k + ω_R,k) với r = 0,0625 m; v_TB = Σ (|v_k| · Δt_k) / Σ Δt_k trên các mẫu trạng thái điều khiển 50 Hz.',
         'Tích của bán kính bánh xe (m) và vận tốc góc bánh xe (rad/s) cho thứ nguyên vận tốc dài là mét trên giây (m/s).',
     ),
-    (
-        'Hệ số điều chỉnh tốc độ trung bình',
-        'không thứ nguyên',
-        's_TB = (1/N_step) Σ s_k, trong đó s_k ∈ [0,65; 1,00] là lệnh nhân tỷ lệ tốc độ do tầng SAC xuất ở 20 Hz (bằng 1,000 với các bộ điều khiển cổ điển).',
-        'Là tỷ số giữa vận tốc mong muốn sau điều chỉnh và vận tốc tham chiếu Nav2 (v_đặt / v_ref), nên thứ nguyên triệt tiêu (m/s chia m/s = không thứ nguyên).',
-    ),
-    (
-        'Mô-men bánh xe hiệu dụng',
-        'N·m',
-        'τ_RMS = sqrt( Σ [0,5·(τ_L,k² + τ_R,k²) · Δt_k] / Σ Δt_k ), tính trên lệnh mô-men cuối cùng xuất ra hai bánh sau bộ giới hạn ở 50 Hz.',
-        'Mô-men xoắn là tích của lực tiếp tuyến (N) và cánh tay đòn/bán kính bánh xe (m), đơn vị SI là Niutơn-mét (N·m). Bình phương, lấy trung bình theo thời gian rồi khai căn giữ nguyên đơn vị N·m.',
-    ),
-    (
-        'Chỉ số năng lượng điều khiển bậc hai',
-        'N²·m²·s',
-        'E_ctrl = Σ (τ_L,k² + τ_R,k²) · Δt_k ≈ ∫₀ᵀ (τ_L(t)² + τ_R(t)²) dt (chỉ số tổn hao điều khiển kiểu LQR/Joule tỉ lệ với tổn hao đồng I²R trên cuộn dây động cơ).',
-        'Lấy bình phương mô-men xoắn ((N·m)² = N²·m²) rồi nhân với khoảng thời gian tích phân Δt (s) cho ra thứ nguyên N²·m²·s. Vì dòng điện động cơ I ∝ τ, đại lượng này tỷ lệ thuận trực tiếp với nhiệt lượng tổn hao đồng ∫ I²R dt (Joule) khi R và hằng số mô-men K_t không đổi.',
-    ),
-    (
-        'Tỷ lệ chạm giới hạn tốc độ biến thiên mô-men',
-        '%',
-        'Slew(%) = 100 × Σ (1_{bị_cắt_slew,k} · Δt_k) / Σ Δt_k, đo phần trăm thời gian mà ít nhất một bánh xe bị kẹp tốc độ biến thiên |dτ/dt| ≤ 10,0 N·m/s.',
-        'Là tỷ số giữa tổng thời gian bị giới hạn (s) và tổng thời gian chạy (s) nhân 100, nên là đại lượng không thứ nguyên có đơn vị phần trăm (%).',
-    ),
-    (
-        'Tỷ lệ bão hòa mô-men điều khiển',
-        '%',
-        'Sat(%) = 100 × Σ (1_{bão_hòa,k} · Δt_k) / Σ Δt_k, đo phần trăm thời gian mà ít nhất một bánh xe chạm trần mô-men điều khiển tốc độ 2,0 N·m.',
-        'Tương tự Slew(%), là tỷ số thời gian chạm bão hòa trên tổng thời gian chạy nhân 100, đơn vị phần trăm (%).',
-    ),
-    (
-        'Kiểm định Wilcoxon ghép cặp (p-value) & Cohen\'s d',
-        'không thứ nguyên',
-        'Ghép cặp từng (kịch bản, seed) giống hệt nhau giữa bộ đề xuất (Ours) và từng đối thủ: tính d_i = x_Ours,i - x_Base,i; chạy kiểm định phi tham số Wilcoxon signed-rank 2 phía để lấy p-value (* p<0,05; ** p<0,01; *** p<0,001; ns không có ý nghĩa) và kích thước hiệu ứng ghép cặp Cohen\'s d = mean(d_i) / std(d_i).',
-        'Cả p-value (xác suất thống kê trong [0, 1]) và Cohen\'s d (tỷ số giữa chênh lệch trung bình và độ lệch chuẩn có cùng đơn vị nên triệt tiêu) đều là đại lượng không thứ nguyên.',
-    ),
 )
+
+
+def _format_cell_vi(st: dict, key: str, dec: int, show_std: bool) -> str:
+    m = st['mean']
+    if not math.isfinite(m):
+        return '— (0 đạt)' if key == 'duration_success_s' else 'N/A'
+    if show_std and st.get('n', 0) > 1:
+        base = f'{fmt_vi(m, dec)} ± {fmt_vi(st["std"], dec)}'
+    else:
+        base = fmt_vi(m, dec)
+    if key == 'duration_success_s':
+        return f'{base} (n={st["n"]})'
+    return base
 
 
 def _write_q1_markdown_report(
@@ -1191,7 +1499,6 @@ def _write_q1_markdown_report(
     episodes_expected: int,
 ) -> Path:
     proto = summary['protocol']
-    ctrl_label_map = {c.key: c.label for c in controllers}
 
     def md_table(scope_dict: dict) -> str:
         header = '| Chỉ số đánh giá (Vật lý) | ' + ' | '.join(c.label for c in controllers) + ' |'
@@ -1204,92 +1511,57 @@ def _write_q1_markdown_report(
             for c in controllers:
                 st = scope_dict[c.key][key]
                 m = st['mean']
-                txt = f'{fmt_vi(m, dec)} ± {fmt_vi(st["std"], dec)}' if show_std else fmt_vi(m, dec)
+                txt = _format_cell_vi(st, key, dec, show_std)
                 if math.isfinite(m) and math.isfinite(best) and math.isclose(m, best, rel_tol=1e-6, abs_tol=1e-6):
                     txt = f'**{txt}**'
                 cells.append(txt)
             lines.append(f'| {label} | ' + ' | '.join(cells) + ' |')
         return '\n'.join(lines)
 
-    def md_stat_table(scope_key: str) -> str:
-        sub = [r for r in stat_rows if r['scope'] == scope_key]
-        if not sub:
-            return '_Không có dữ liệu kiểm định._'
-        lines = [
-            '| Đối thủ so sánh | Chỉ số đánh giá | Số cặp (n) | Bộ đề xuất (Ours) | Đối thủ | Chênh lệch (%) | Wilcoxon p-value | Cohen\'s d |',
-            '|---|---|---:|---:|---:|---:|---:|---:|',
-        ]
-        for r in sub:
-            p_str = '<0,001' if r['p_value'] < 0.001 else fmt_vi(r['p_value'], 4)
-            m_vi = VI_METRIC_LABEL_BY_KEY.get(r['metric'], r['metric'])
-            b_vi = ctrl_label_map.get(r['baseline'], r['baseline'])
-            lines.append(
-                f'| {b_vi} | {m_vi} | {r["n_pairs"]} | {fmt_vi(r["proposed_mean"], 3)} | '
-                f'{fmt_vi(r["baseline_mean"], 3)} | {fmt_vi(r["delta_pct"], 1)}% | '
-                f'{p_str} ({r["significance"]}) | {fmt_vi(r["cohen_d"], 2)} |'
-            )
-        return '\n'.join(lines)
-
     md_lines = [
-        '# Báo Cáo So Sánh Thực Nghiệm Chuẩn Bài Báo Q1 — 7 Bộ Điều Khiển (420 Lượt Chạy)',
+        '# Báo Cáo So Sánh Thực Nghiệm Chuẩn Q1 — 7 Bộ Điều Khiển (420 Lượt Chạy)',
         '',
         '## 1. Giao Thức Thí Nghiệm Đồng Bộ 100%',
         '',
-        '| Tham số giao thức đồng bộ | Giá trị chuẩn Q1 áp dụng cho TẤT CẢ 7 bộ điều khiển |',
-        '|---|---|',
-        f'| Bước mô phỏng đồng bộ (`step_seconds`) | **{proto["step_seconds"]} s (50 ms / {proto["rl_rate_hz"]:.0f} Hz)** — đồng bộ hoàn toàn giữa các bộ cổ điển và RL |',
-        f'| Tần số điều khiển tầng nội (`control_rate`) | **{proto["inner_control_rate_hz"]:.0f} Hz (1 ms)** |',
-        f'| Tần số bộ lập kế hoạch cục bộ Nav2 DWB | **{proto["nav2_controller_hz"]:.0f} Hz** (tốc độ tham chiếu **{proto["nav2_max_vel_x"]} m/s**) |',
-        f'| Giới hạn mô-men điều khiển tốc độ (`max_velocity_control_torque`) | **{proto["max_velocity_control_torque"]} N·m** |',
-        f'| Giới hạn tốc độ biến thiên mô-men (`max_effort_rate`) | **{proto["max_effort_rate"]} N·m/s** |',
-        f'| Trần mô-men cực đại bánh xe (`max_wheel_torque`) | **{proto["max_wheel_torque"]} N·m** |',
-        f'| Hình học robot mô phỏng | Bán kính bánh `r = {proto["wheel_radius"]} m`, khoảng cách 2 bánh `L = {proto["wheel_separation"]} m` |',
-        f'| Xử lý cảm biến IMU | Lấy mẫu **50 Hz (`{proto["imu_period_s"]} s`)**, lọc thông thấp bậc 1 **`{proto["imu_cutoff_hz"]} Hz`** |',
-        f'| Ngưỡng cắt lệch hành lang & giới hạn thời gian | `max_path_deviation = {proto["max_path_deviation_m"]} m`, `max_episode_seconds = {proto["max_episode_seconds"]} s` |',
-        f'| Quy mô thực nghiệm | **6 kịch bản** (3 địa hình huấn luyện + 3 kịch bản OOD `S1–S3`, **bỏ `S4`**) × **7 bộ điều khiển** × **{episodes_expected} seeds/ô** = **{len(scenarios) * len(controllers) * episodes_expected} lượt** |',
-        '| Chính sách chỉ số đánh giá | **100% chỉ số vật lý khách quan**, loại bỏ hoàn toàn `RewV2` / hàm thưởng RL khỏi bảng so sánh |',
+        f'- **Bước đồng bộ**: `{proto["step_seconds"]} s` (`50 ms / {proto["rl_rate_hz"]:.0f} Hz`) cho tất cả 7 bộ điều khiển · **Tầng nội**: `{proto["inner_control_rate_hz"]:.0f} Hz` · **Nav2 DWB**: `{proto["nav2_controller_hz"]:.0f} Hz ({proto["nav2_max_vel_x"]} m/s)`.',
+        f'- **Giới hạn phần cứng đồng nhất**: `max_velocity_control_torque = {proto["max_velocity_control_torque"]} N·m`, `max_effort_rate = {proto["max_effort_rate"]} N·m/s`, `max_wheel_torque = {proto["max_wheel_torque"]} N·m`, `IMU LPF = {proto["imu_cutoff_hz"]} Hz`.',
+        f'- **Quy mô**: 6 kịch bản (3 địa hình huấn luyện `ID1–ID3` + 3 kịch bản OOD `S1–S3`, **bỏ `S4`**) × 7 bộ điều khiển × {episodes_expected} seeds/ô = **{len(scenarios) * len(controllers) * episodes_expected} lượt**.',
+        '- **Lưu ý công bằng**: `Thời gian hoàn thành tuyến (s)` **chỉ tính trên các lượt đạt nhiệm vụ** (`mission_pass = Đạt`), loại bỏ các lượt dừng sớm do lệch hành lang.',
         '',
     ]
 
     if summary['overall_in_dist']:
         md_lines += [
-            f'## 2. Bảng Tổng Hợp Trên 3 Địa Hình Huấn Luyện (In-Distribution — {episodes_expected * 3} lượt / bộ)',
+            f'## 2. Tổng Hợp 3 Địa Hình Huấn Luyện (ID1–ID3 — {episodes_expected * 3} lượt / bộ)',
+            '',
+            '![Biểu đồ thanh ngang 7 chỉ số trên 3 địa hình huấn luyện](q1_indist_comparison.png)',
             '',
             md_table(summary['overall_in_dist']),
-            '',
-            '### Kiểm định thống kê Wilcoxon ghép cặp — Tổng hợp 3 địa hình huấn luyện (`Ours` so với từng đối thủ)',
-            '',
-            md_stat_table('ALL_IN_DIST'),
             '',
         ]
 
     if summary['overall_ood']:
         md_lines += [
-            f'## 3. Bảng Tổng Hợp Độ Bền Ngoài Phân Phối Zero-Shot OOD: S1–S3 (Bỏ S4 — {episodes_expected * 3} lượt / bộ)',
+            f'## 3. Tổng Hợp Độ Bền Ngoài Phân Phối OOD: S1–S3 (Bỏ S4 — {episodes_expected * 3} lượt / bộ)',
+            '',
+            '![Biểu đồ thanh ngang 7 chỉ số ngoài phân phối OOD S1-S3](q1_ood_comparison.png)',
             '',
             md_table(summary['overall_ood']),
-            '',
-            '### Kiểm định thống kê Wilcoxon ghép cặp — Tổng hợp 3 kịch bản OOD `S1–S3` (`Ours` so với từng đối thủ)',
-            '',
-            md_stat_table('ALL_OOD'),
-            '',
-        ]
-
-    md_lines += ['## 4. Bảng Chi Tiết Từng Địa Hình & Từng Kịch Bản OOD', '']
-    for sc in scenarios:
-        md_lines += [
-            f'### {sc.title} ({episodes_expected} lượt / bộ điều khiển)',
-            '',
-            f'_{sc.description}_',
-            '',
-            md_table(summary['by_scenario'][sc.key]),
             '',
         ]
 
     md_lines += [
-        '## 5. Phụ Lục: Cách Tính Các Thông Số Báo Cáo & Giải Thích Ý Nghĩa Vật Lý Của Đơn Vị',
+        '## 4. Bản Đồ Nhiệt So Sánh Chi Tiết Từng Địa Hình & Kịch Bản OOD (ID1–ID3 | S1–S3)',
         '',
-        'Tất cả các chỉ số trên được tính trực tiếp từ dữ liệu ghi lại theo từng bước mô phỏng (`episode_*/steps.jsonl`) bằng hàm `analyze_episode` trong `rl_training/eval_multi_terrain_ours.py` và tổng hợp bởi `rl_training/run_q1_benchmark.py`. Để tránh sai lệch do khoảng thời gian lấy mẫu không đều, mọi đại lượng liên tục theo thời gian đều dùng phép tính **trọng số thời gian giữ bậc không (Zero-Order Hold — ZOH)** theo độ rộng từng khoảng $\\Delta t_k$.',
+        '![Bản đồ nhiệt so sánh 7 bộ điều khiển trên từng kịch bản](q1_scenario_heatmap.png)',
+        '',
+        '## 5. Đồ Thị Quỹ Đạo Đường Đi Trung Bình y(x) Trên 6 Kịch Bản',
+        '',
+        '![Đồ thị quỹ đạo đường đi trung bình y(x)](q1_trajectories_xy.png)',
+        '',
+        '## 6. Phụ Lục: Cách Tính 7 Thông Số Báo Cáo & Giải Thích Ý Nghĩa Vật Lý Của Đơn Vị',
+        '',
+        'Tất cả 7 chỉ số được tính trực tiếp từ `episode_*/steps.jsonl` với phép lấy trung bình/RMS theo trọng số thời gian giữ bậc không (Zero-Order Hold — ZOH).',
         '',
         '| Chỉ số báo cáo | Đơn vị | Công thức & Cách tính trong mã nguồn | Giải thích vì sao có đơn vị này |',
         '|---|---|---|---|',
@@ -1313,9 +1585,9 @@ def _write_q1_html_report(
     png_id: Optional[Path],
     png_ood: Optional[Path],
     episodes_expected: int,
+    png_traj: Optional[Path] = None,
+    png_heat: Optional[Path] = None,
 ) -> Path:
-    ctrl_label_map = {c.key: c.label for c in controllers}
-
     def render_table(scope_dict: dict) -> str:
         head = ''.join(f'<th>{escape(c.label)}</th>' for c in controllers)
         body = []
@@ -1326,42 +1598,13 @@ def _write_q1_html_report(
             for ctrl in controllers:
                 st = scope_dict[ctrl.key][key]
                 m = st['mean']
-                val = (
-                    f'{fmt_vi(m, dec)} ± {fmt_vi(st["std"], dec)}'
-                    if show_std else fmt_vi(m, dec)
-                )
+                val = _format_cell_vi(st, key, dec, show_std)
                 is_best = math.isfinite(m) and math.isfinite(best) and math.isclose(m, best, rel_tol=1e-6, abs_tol=1e-6)
-                cells.append(f'<td><strong>{val}</strong></td>' if is_best else f'<td>{val}</td>')
+                cells.append(f'<td><strong>{escape(val)}</strong></td>' if is_best else f'<td>{escape(val)}</td>')
             body.append(f'<tr><th scope="row">{escape(label)}</th>{"".join(cells)}</tr>')
         return (
-            f'<div class="scroll"><table><thead><tr><th>Chỉ số đánh giá (Vật lý)</th>{head}</tr></thead>'
+            f'<div class="scroll"><table><thead><tr><th>Chỉ số đánh giá (7 chỉ số cốt lõi)</th>{head}</tr></thead>'
             f'<tbody>{"".join(body)}</tbody></table></div>'
-        )
-
-    def render_stat_table(scope_key: str) -> str:
-        sub = [r for r in stat_rows if r['scope'] == scope_key]
-        if not sub:
-            return '<p>Không có dữ liệu kiểm định.</p>'
-        rows = []
-        for r in sub:
-            p_str = '<0,001' if r['p_value'] < 0.001 else fmt_vi(r['p_value'], 4)
-            m_vi = VI_METRIC_LABEL_BY_KEY.get(r['metric'], r['metric'])
-            b_vi = ctrl_label_map.get(r['baseline'], r['baseline'])
-            rows.append(
-                f'<tr><th scope="row">{escape(b_vi)}</th>'
-                f'<td style="text-align:left">{escape(m_vi)}</td>'
-                f'<td>{r["n_pairs"]}</td>'
-                f'<td>{fmt_vi(r["proposed_mean"], 3)}</td>'
-                f'<td>{fmt_vi(r["baseline_mean"], 3)}</td>'
-                f'<td>{fmt_vi(r["delta_pct"], 1)}%</td>'
-                f'<td>{p_str} ({escape(r["significance"])})</td>'
-                f'<td>{fmt_vi(r["cohen_d"], 2)}</td></tr>'
-            )
-        return (
-            '<div class="scroll"><table><thead><tr>'
-            '<th>Đối thủ so sánh</th><th>Chỉ số đánh giá</th><th>Số cặp (n)</th><th>Bộ đề xuất (Ours)</th><th>Đối thủ</th>'
-            '<th>Chênh lệch (%)</th><th>Wilcoxon p-value</th><th>Cohen\'s d</th>'
-            f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
         )
 
     def render_appendix_table() -> str:
@@ -1398,29 +1641,34 @@ def _write_q1_html_report(
       <div class="card"><div class="k">Sai số bám ngang hiệu dụng (OOD S1–S3)</div><div class="v">{fmt_vi(prop_ood['amcl_rmse_cm']['mean'], 2)} ± {fmt_vi(prop_ood['amcl_rmse_cm']['std'], 2)} cm</div></div>
     </div>'''
 
-    toc_sc = ''.join(
-        f'<a href="#sc-{escape(sc.key)}">{escape(sc.key)}</a>'
-        for sc in scenarios
-    )
-    scenario_sections = []
-    for sc in scenarios:
-        scenario_sections.append(f'''
-<section id="sc-{escape(sc.key)}">
-  <h3>{escape(sc.title)} ({episodes_expected} lượt / bộ điều khiển)</h3>
-  <p class="desc">{escape(sc.description)}</p>
-  {render_table(summary['by_scenario'][sc.key])}
-</section>''')
+    heat_section = ''
+    if png_heat is not None and png_heat.is_file():
+        heat_section = f'''
+  <section id="ban-do-nhiet">
+    <h2>3. Bản đồ nhiệt so sánh chi tiết từng địa hình &amp; kịch bản OOD (ID1–ID3 | S1–S3)</h2>
+    <p class="desc">Mỗi cột tô màu theo xếp hạng riêng trên từng kịch bản: <strong>xanh lá đậm = tốt nhất (★)</strong>, vàng = trung bình, đỏ = kém nhất. Nhìn trực diện không bị rối đường.</p>
+    {img_block(png_heat, 'Bản đồ nhiệt so sánh 7 bộ điều khiển trên từng kịch bản')}
+  </section>'''
+
+    traj_section = ''
+    if png_traj is not None and png_traj.is_file():
+        traj_section = f'''
+  <section id="quy-dao">
+    <h2>4. Đồ thị quỹ đạo đường đi trung bình y(x) trên 6 kịch bản</h2>
+    <p class="desc">Đường nét đứt đen là quỹ đạo tham chiếu (<code>y = 0 cm</code>); hai đường chấm đỏ là biên hành lang an toàn (<code>±20 cm</code>). Bộ đề xuất (<strong>xanh lá nét liền đậm</strong>) giữ tâm xe ôm sát quỹ đạo tham chiếu xuyên suốt toàn tuyến 11 m.</p>
+    {img_block(png_traj, 'Đồ thị quỹ đạo đường đi trung bình y(x) của 7 bộ điều khiển trên 6 kịch bản')}
+  </section>'''
 
     html = f'''<!doctype html>
 <html lang="vi">
 <head>
   <meta charset="utf-8">
-  <title>Báo cáo So sánh Chuẩn Q1 — 7 Bộ Điều Khiển (420 Lượt Chạy)</title>
+  <title>Báo cáo So sánh Chuẩn Q1 — 7 Bộ Điều Khiển (7 Chỉ Số Cốt Lõi &amp; Quỹ Đạo)</title>
   <style>
     body{{font-family:system-ui,-apple-system,sans-serif;max-width:1340px;margin:24px auto;padding:0 18px;color:#1b2836;line-height:1.55}}
     h1,h2,h3{{color:#0e3854}}
-    .toc{{display:flex;flex-wrap:wrap;gap:8px 16px;margin:12px 0 18px;padding:10px 14px;background:#f7fafc;border:1px solid #d5e0e8;border-radius:8px}}
-    .toc a{{color:#0c5b87;text-decoration:none;font-weight:600;font-size:.92rem}}
+    .toc{{display:flex;flex-wrap:wrap;gap:8px 18px;margin:12px 0 18px;padding:10px 14px;background:#f7fafc;border:1px solid #d5e0e8;border-radius:8px}}
+    .toc a{{color:#0c5b87;text-decoration:none;font-weight:600;font-size:.93rem}}
     .toc a:hover{{text-decoration:underline}}
     .cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:14px 0 20px}}
     .card{{background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:12px 14px}}
@@ -1429,18 +1677,19 @@ def _write_q1_html_report(
     .proto{{background:#f4f8fb;border:1px solid #cfe0ee;border-radius:10px;padding:12px 16px;margin:14px 0}}
     .chart-box{{margin:14px 0 22px;text-align:center}}
     .chart-box img{{max-width:100%;height:auto;border:1px solid #d5e0e8;border-radius:8px}}
-    table{{border-collapse:collapse;width:100%;margin:12px 0;font-size:.89rem}}
-    th,td{{border:1px solid #d5e0e8;padding:6px 9px;text-align:right}}
+    table{{border-collapse:collapse;width:100%;margin:12px 0;font-size:.90rem}}
+    th,td{{border:1px solid #d5e0e8;padding:7px 10px;text-align:right}}
     th[scope="row"]{{text-align:left;background:#f7fafc;font-weight:600}}
     thead th{{background:#e9f1f7;text-align:center}}
     code{{background:#eef4f8;padding:2px 5px;border-radius:4px;font-size:.86em}}
     .scroll{{overflow-x:auto}}
     .desc{{color:#334155;margin:4px 0 10px}}
+    .note{{font-size:.88rem;color:#475569;margin:6px 0 14px}}
   </style>
 </head>
 <body>
   <header>
-    <h1>Báo Cáo So Sánh Thực Nghiệm Chuẩn Bài Báo Q1 — 7 Bộ Điều Khiển (420 Lượt Chạy)</h1>
+    <h1>Báo Cáo So Sánh Thực Nghiệm Chuẩn Q1 — 7 Bộ Điều Khiển (420 Lượt Chạy)</h1>
     <div class="proto">
       <strong>Giao thức đồng bộ 100% (Protocol Parity Audit):</strong>
       Bước đồng bộ = <strong>{proto['step_seconds']} s (50 ms / 20 Hz)</strong> cho TẤT CẢ {len(controllers)} bộ điều khiển ·
@@ -1449,41 +1698,35 @@ def _write_q1_html_report(
       Trần mô-men điều khiển tốc độ = <strong>{proto['max_velocity_control_torque']} N·m</strong> ·
       Giới hạn tốc độ biến thiên = <strong>{proto['max_effort_rate']} N·m/s</strong> ·
       Lọc IMU = <strong>{proto['imu_cutoff_hz']} Hz</strong> ·
-      Bỏ S4 &amp; bỏ toàn bộ hàm thưởng RL khỏi bảng so sánh.
+      Bỏ S4 &amp; bỏ toàn bộ hàm thưởng RL · <strong>Thời gian hoàn thành tuyến chỉ tính trên các lượt thành công</strong>.
     </div>
     {cards_html}
     <nav class="toc">
       <a href="#indist">1. Tổng hợp 3 địa hình huấn luyện</a>
       <a href="#ood">2. Tổng hợp OOD (S1–S3)</a>
-      <a href="#details">3. Chi tiết từng kịch bản:</a>
-      {toc_sc}
-      <a href="#phu-luc">4. Phụ lục công thức &amp; giải thích đơn vị</a>
+      <a href="#ban-do-nhiet">3. Bản đồ nhiệt từng kịch bản</a>
+      <a href="#quy-dao">4. Đồ thị quỹ đạo đường đi y(x)</a>
+      <a href="#phu-luc">5. Phụ lục công thức &amp; giải thích đơn vị</a>
     </nav>
   </header>
 
   <section id="indist">
-    <h2>1. Tổng hợp trên 3 địa hình huấn luyện (In-Distribution)</h2>
-    {img_block(png_id, 'Biểu đồ so sánh trên 3 địa hình huấn luyện')}
+    <h2>1. So sánh trên 3 địa hình huấn luyện (ID1–ID3 — {episodes_expected * 3} lượt / bộ)</h2>
+    {img_block(png_id, 'Biểu đồ thanh ngang so sánh 7 chỉ số trên 3 địa hình huấn luyện')}
     {render_table(summary['overall_in_dist']) if summary['overall_in_dist'] else ''}
-    <h3>Kiểm định thống kê Wilcoxon ghép cặp (Bộ đề xuất so với từng đối thủ — 3 địa hình huấn luyện)</h3>
-    {render_stat_table('ALL_IN_DIST')}
+    <p class="note"><em>*Chú thích:</em> Giá trị in đậm là tốt nhất trên từng hàng. Chỉ số <strong>Thời gian hoàn thành tuyến</strong> chỉ tính trên số lượt đạt nhiệm vụ <code>(n)</code> để tránh sai lệch do các lượt trượt bị dừng sớm.</p>
   </section>
 
   <section id="ood">
-    <h2>2. Tổng hợp độ bền ngoài phân phối Zero-Shot OOD (S1–S3, bỏ S4)</h2>
-    {img_block(png_ood, 'Biểu đồ so sánh độ bền ngoài phân phối OOD S1-S3')}
+    <h2>2. So sánh độ bền ngoài phân phối Zero-Shot OOD: S1–S3 (Bỏ S4 — {episodes_expected * 3} lượt / bộ)</h2>
+    {img_block(png_ood, 'Biểu đồ thanh ngang so sánh 7 chỉ số ngoài phân phối OOD S1-S3')}
     {render_table(summary['overall_ood']) if summary['overall_ood'] else ''}
-    <h3>Kiểm định thống kê Wilcoxon ghép cặp (Bộ đề xuất so với từng đối thủ — 3 kịch bản OOD S1–S3)</h3>
-    {render_stat_table('ALL_OOD')}
+    <p class="note"><em>*Chú thích:</em> Trên các kịch bản OOD khó (<code>S1</code>, <code>S3</code>), một số bộ cổ điển có tỷ lệ trượt cao nên chỉ những lượt vượt qua hết tuyến mới được tính vào <strong>Thời gian hoàn thành tuyến</strong>.</p>
   </section>
-
-  <section id="details">
-    <h2>3. Chi tiết từng địa hình &amp; kịch bản OOD</h2>
-    {''.join(scenario_sections)}
-  </section>
-
+  {heat_section}
+  {traj_section}
   <section id="phu-luc">
-    <h2>4. Phụ lục: Cách tính các thông số báo cáo &amp; Giải thích vì sao có đơn vị tương ứng</h2>
+    <h2>5. Phụ lục: Cách tính 7 thông số báo cáo &amp; Giải thích vì sao có đơn vị tương ứng</h2>
     <p class="desc">Mọi chỉ số liên tục theo thời gian đều tính bằng tích phân trọng số thời gian giữ bậc không (Zero-Order Hold — ZOH) trực tiếp từ tập dữ liệu <code>episode_*/steps.jsonl</code>.</p>
     {render_appendix_table()}
   </section>
